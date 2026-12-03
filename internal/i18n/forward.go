@@ -11,4 +11,7 @@ func init() {
 	dict["forward.listening"] = [3]string{"Listening on %s for runtime port %d (%s).", "本机 %s 正在监听，对应运行时端口 %d（%s）。", "本機 %s 正在監聽，對應執行階段連接埠 %d（%s）。"}
 	dict["forward.check_failed"] = [3]string{"ComfyUI forward at %s failed its HTTP check. %s", "%s 的 ComfyUI 转发未通过 HTTP 检查。%s", "%s 的 ComfyUI 轉送未通過 HTTP 檢查。%s"}
 	dict["forward.check_ready"] = [3]string{"ComfyUI answered /system_stats through %s.", "已通过 %s 收到 ComfyUI 的 /system_stats 响应。", "已透過 %s 收到 ComfyUI 的 /system_stats 回應。"}
+	dict["forward.relay"] = [3]string{"SSH port forwarding to runtime port %d did not open (%s). Forwarding through the SSH command channel for this runtime.", "到运行时端口 %d 的 SSH 端口转发未能打开（%s）。本运行时已改用 SSH 命令通道转发。", "到執行階段連接埠 %d 的 SSH 連接埠轉送未能開啟（%s）。此執行階段已改用 SSH 命令通道轉送。"}
+	dict["transport.forward_stalled"] = [3]string{"The SSH server did not answer the direct-tcpip request", "SSH 服务未响应 direct-tcpip 请求", "SSH 伺服器未回應 direct-tcpip 請求"}
+	dict["transport.relay_failed"] = [3]string{"The relay to runtime port %d exited with status %d: %s", "到运行时端口 %d 的命令通道转发以状态 %d 退出：%s", "到執行階段連接埠 %d 的命令通道轉送以狀態 %d 結束：%s"}
 }

@@ -21,8 +21,8 @@ var Script []byte
 // Home is where the agent keeps its files on the runtime.
 const Home = "/content/colaunch"
 
-// Path is where the agent is.
-const Path = Home + "/agent.py"
+// Path is where the agent is, Home + "/agent.py".
+const Path = colab.AgentPath
 
 // MuxReady is the line the tunnel prints once it reads.
 const MuxReady = "@@COLAUNCH-MUX-READY@@"

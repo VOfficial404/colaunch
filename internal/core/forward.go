@@ -18,8 +18,10 @@ import (
 )
 
 const (
-	comfyDialTimeout  = 25 * time.Second
-	comfyCheckTimeout = 30 * time.Second
+	// A dial may wait forwardOpenTimeout for direct-tcpip, then open the
+	// relay's exec channel; a check may dial again on a replacement SSH.
+	comfyDialTimeout  = 30 * time.Second
+	comfyCheckTimeout = 45 * time.Second
 )
 
 var localForwardHTTP = &http.Client{

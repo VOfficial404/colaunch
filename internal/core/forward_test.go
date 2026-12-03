@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"colaunch/internal/colab"
+	"colaunch/internal/e2e"
+	"colaunch/internal/i18n"
 	"colaunch/internal/plugins"
 
 	"github.com/coder/websocket"
@@ -277,5 +279,110 @@ func TestStopForwardAfterDeleteFailure(t *testing.T) {
 	if c, err := net.DialTimeout("tcp", addr2, 200*time.Millisecond); err == nil {
 		c.Close()
 		t.Fatal("rebuilt forward still accepted connections after stop")
+	}
+}
+
+// A runtime whose SSH server runs commands but never answers direct-tcpip
+// opens, as a live ComfyUI runtime did, forwards through agent.py relay and
+// keeps doing so without trying direct-tcpip again.
+func TestComfyForwardRelaysWhenDirectTCPStalls(t *testing.T) {
+	restore := forwardOpenTimeout
+	forwardOpenTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { forwardOpenTimeout = restore })
+	relay := e2e.NewRelay(t)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/system_stats":
+			fmt.Fprint(w, `{"system":{"os":"test"},"devices":[]}`)
+		case "/echo":
+			io.Copy(w, r.Body)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer backend.Close()
+	var stalled atomic.Int32
+	held := make(chan ssh.NewChannel, 16)
+	proxy := forwardProxy(t, func(ch ssh.NewChannel) {
+		if ch.ChannelType() == "session" {
+			relay.Serve(t, ch)
+			return
+		}
+		stalled.Add(1)
+		held <- ch // never answered
+	})
+	conn := &colab.Connection{URL: proxy.URL}
+	a := acct("a@example.com")
+	a.Client = &colab.Client{
+		Token: func(context.Context) (string, error) { return "access-token", nil },
+		HTTP: &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+			return forwardRuntimeResponse(r, conn), nil
+		})},
+	}
+	m := New(t.TempDir(), mapSecrets{})
+	defer m.Close()
+	m.http = proxy.Client()
+	wait := forwardPosts(t, m)
+	port := backend.Listener.Addr().(*net.TCPAddr).Port
+	p := plugins.Port{Name: "ComfyUI", Remote: port, Kind: plugins.PortComfy, Path: "/"}
+	s := &Session{rid: "test-runtime", Phase: PhaseRunning}
+	m.Sessions = []*Session{s}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	first, err := m.openTransport(ctx, s, conn, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.storeTransport(ctx, first, conn, 0); err != nil {
+		t.Fatal(err)
+	}
+	m.forwardAll(s, a, 0, []plugins.Port{p}, nil)
+	wait(func() bool { return len(s.Forwards) == 1 })
+	f := s.Forwards[0]
+	wait(func() bool { return !f.Checking })
+	if !f.Verified || f.Address() == "" || f.CheckErr != "" {
+		t.Fatalf("ComfyUI check did not pass through the relay: %+v", f)
+	}
+	if stalled.Load() != 1 || relay.Execs() < 1 || !colab.Alive(first) {
+		t.Fatalf("direct-tcpip opens %d, relays %d, SSH alive %t", stalled.Load(), relay.Execs(), colab.Alive(first))
+	}
+
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 10 * time.Second}
+	data := make([]byte, 1<<20+123)
+	rand.Read(data)
+	for range 3 {
+		resp, err := client.Post("http://"+f.Address()+"/echo", "application/octet-stream", bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || !bytes.Equal(body, data) {
+			t.Fatalf("relayed echo returned %d bytes, %v", len(body), err)
+		}
+	}
+	if stalled.Load() != 1 || relay.Execs() < 4 {
+		t.Fatalf("later connections: direct-tcpip opens %d, relays %d", stalled.Load(), relay.Execs())
+	}
+	notice := i18n.F("forward.relay", port, fmt.Errorf("%w: %w", colab.ErrForwardStalled, context.DeadlineExceeded).Error())
+	relayNotices := func() (n int) {
+		for _, l := range s.Log {
+			if l.Text == notice {
+				n++
+			}
+		}
+		return n
+	}
+	wait(func() bool { return relayNotices() > 0 })
+	if n := relayNotices(); n != 1 {
+		t.Fatalf("relay notice logged %d times", n)
+	}
+
+	// Another runtime tries direct-tcpip again.
+	s.mu.Lock()
+	s.gen++
+	s.mu.Unlock()
+	if s.relaying(1) {
+		t.Fatal("relay remembered across generations")
 	}
 }

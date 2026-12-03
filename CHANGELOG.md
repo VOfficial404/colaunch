@@ -2,6 +2,10 @@
 
 The release workflow takes a version's notes from its section here.
 
+## [0.1.17]
+
+- Forward ports through the SSH command channel when Colab leaves direct port forwarding unanswered for 8 seconds or refuses it. `agent.py relay` carries each connection on the runtime, and the session keeps using it for that runtime. This fixes ComfyUI starting but its local address failing with “context deadline exceeded”.
+
 ## [0.1.16]
 
 - Use Colab SSH for commands, uploads, deployment monitoring, and local port forwarding. Local listeners reconnect on new requests if SSH drops.

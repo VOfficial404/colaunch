@@ -317,6 +317,29 @@ func (m *Manager) stream(ctx context.Context, s *Session, a *Account, command, r
 	return stream, reader, nil
 }
 
+// forwardOpenTimeout is how long a direct-tcpip open may go unanswered
+// before forwarding switches to agent.py relay on an exec channel.
+var forwardOpenTimeout = 8 * time.Second
+
+// relaying reports whether this runtime's forwards already use the relay.
+func (s *Session) relaying(gen int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.relay && s.relayGen == gen && s.relayRID == s.rid && s.gen == gen
+}
+
+// rememberRelay keeps later forwards of this runtime and generation on the
+// relay, and reports whether this call made the switch.
+func (s *Session) rememberRelay(gen int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gen != gen || (s.relay && s.relayGen == gen && s.relayRID == s.rid) {
+		return false
+	}
+	s.relay, s.relayGen, s.relayRID = true, gen, s.rid
+	return true
+}
+
 func (m *Manager) dialForward(ctx context.Context, s *Session, a *Account, gen, port int) (io.ReadWriteCloser, error) {
 	s.mu.Lock()
 	legacy := s.ttyStatus != 0
@@ -331,10 +354,29 @@ func (m *Manager) dialForward(ctx context.Context, s *Session, a *Account, gen, 
 			if !ok {
 				break
 			}
-			conn, err := client.DialPort(ctx, port)
+			if s.relaying(gen) {
+				conn, err := client.RelayPort(ctx, port)
+				if attempt == 1 || !errors.Is(err, colab.ErrSSHClosed) || ctx.Err() != nil {
+					return conn, err
+				}
+				continue
+			}
+			conn, err := client.DialPortWithin(ctx, port, forwardOpenTimeout)
 			var rejected *ssh.OpenChannelError
-			if errors.As(err, &rejected) && rejected.Reason == ssh.Prohibited {
-				return nil, fmt.Errorf("%s: %w", i18n.T("forward.ssh_prohibited"), err)
+			refused := errors.As(err, &rejected) && (rejected.Reason == ssh.Prohibited || rejected.Reason == ssh.UnknownChannelType)
+			if refused || errors.Is(err, colab.ErrForwardStalled) {
+				// The server may still run commands on this connection.
+				relayed, relayErr := client.RelayPort(ctx, port)
+				if relayErr == nil {
+					if s.rememberRelay(gen) {
+						m.logf(s, "%s", i18n.F("forward.relay", port, errText(err)))
+					}
+					return relayed, nil
+				}
+				if refused {
+					err = fmt.Errorf("%s: %w", i18n.T("forward.ssh_prohibited"), err)
+				}
+				return nil, fmt.Errorf("%w; %w", err, relayErr)
 			}
 			if attempt == 1 || !errors.Is(err, colab.ErrSSHClosed) || ctx.Err() != nil {
 				return conn, err

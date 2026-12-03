@@ -56,6 +56,19 @@ traffic updates the watchdog’s activity file. Colab’s SSH connection limit
 depends on the plan, up to five. HTTP 429 surfaces the limit without opening
 a terminal. [Official CLI SSH access](https://github.com/googlecolab/google-colab-cli/blob/7370b25f953a3f9a29f925a85607359f2f05d749/docs/06_ssh_access.md)
 
+A live runtime ran commands over SSH but left `direct-tcpip` opens
+unanswered. A forward therefore waits 8 seconds for the channel, without
+closing the connection, and a late channel is closed. If the open stalls
+or is refused as prohibited or unknown, the forward runs `python3 -u
+agent.py relay PORT` on an exec channel without a PTY. The relay connects
+to `127.0.0.1:PORT` and copies raw bytes between the socket and its
+stdin and stdout. EOF in either direction becomes a half-close. Colaunch
+treats the command's stdout as reads and its stdin as writes. A relay that
+cannot connect exits non-zero, and its bounded stderr becomes the read
+error. After the first relay works, the session uses relays for that
+runtime and generation and logs the switch once. Each connection uses one
+SSH channel. The terminal fallback is unchanged.
+
 An HTTP 404 or an explicitly unsupported upgrade selects the `/colab/tty`
 fallback. Google describes the terminal as a tmux-wrapped bash and removed
 its `/colab/tty` transport in favor of `colab ssh`. Multiple attachments can
@@ -77,10 +90,12 @@ one-shot probe through its control shell. Log reads try the Contents API
 under `/content/colaunch` and then `colaunch/` on HTTP 404, with shell reads
 as a fallback. The installer and watchdog keep running during reconnects.
 
-The local TLS wire test covers the SSH upgrade and channels. Whether runtimes
-created through `colaboratory.googleapis.com` expose `/colab/ssh` and allow
-`direct-tcpip` remains unverified live. The terminal fallback covers runtimes
-that report no SSH endpoint.
+The local TLS wire test covers the SSH upgrade and channels. A second
+in-memory SSH server leaves `direct-tcpip` unanswered and runs the real
+`agent.py relay`. A user report from v0.1.16 shows that runtimes created
+through `colaboratory.googleapis.com` expose `/colab/ssh` and run commands.
+In that report, `direct-tcpip` opens did not complete. The terminal fallback
+covers runtimes that report no SSH endpoint.
 
 ## The watchdog
 

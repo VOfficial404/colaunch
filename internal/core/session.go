@@ -97,6 +97,11 @@ type Session struct {
 	muxStarted    bool
 	lastTraffic   time.Time
 	initialized   bool
+	// relay is set once direct-tcpip failed and agent.py relay worked for
+	// runtime relayRID in generation relayGen; other runtimes try again.
+	relay    bool
+	relayGen int
+	relayRID string
 }
 
 // muxDial is a tunnel being opened.

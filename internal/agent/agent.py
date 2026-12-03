@@ -3,6 +3,8 @@
 # Python's standard library.
 #
 #   agent.py mux               tunnel TCP connections over stdin and stdout
+#   agent.py relay PORT        carry one TCP connection to 127.0.0.1:PORT
+#                              over stdin and stdout
 #   agent.py watchdog          unassign the runtime when it's time, or idle
 #   agent.py status            print the runtime's state as JSON
 #   agent.py run ID SCRIPT     run a plugin's script in the background
@@ -855,6 +857,65 @@ def watchdog():
         time.sleep(15)
 
 
+def relay(port):
+    """Carry one connection to 127.0.0.1:port over stdin and stdout, for
+    SSH servers that run commands but don't open direct-tcpip channels."""
+    try:
+        port = int(port)
+    except ValueError:
+        port = 0
+    if not 1 <= port <= 65535:
+        sys.stderr.write("relay: invalid port\n")
+        sys.exit(2)
+    try:
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+    except OSError as e:
+        sys.stderr.write("relay: cannot connect to 127.0.0.1:%d: %s\n" % (port, e.strerror or e))
+        sys.exit(1)
+    sock.settimeout(None)
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    stdin, stdout = sys.stdin.fileno(), sys.stdout.fileno()
+
+    def upstream():
+        try:
+            while True:
+                data = os.read(stdin, 65536)
+                if not data:
+                    break
+                sock.sendall(data)
+        except OSError:
+            pass
+        try:
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    up = threading.Thread(target=upstream, daemon=True)
+    up.start()
+    ok = True
+    try:
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            view = memoryview(data)
+            while view:
+                view = view[os.write(stdout, view):]
+    except OSError:
+        ok = False
+    # Replace stdout and stderr so the SSH channel sees EOF while the
+    # other direction may still be carrying data.
+    null = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(null, stdout)
+    os.dup2(null, 2)
+    if ok:
+        up.join()
+    sock.close()
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__ or "usage: agent.py mux|watchdog|status|run|running|stop|logs|unassign")
@@ -862,6 +923,10 @@ def main():
     cmd = sys.argv[1]
     if cmd == "mux":
         Mux().run()
+    elif cmd == "relay":
+        if len(sys.argv) != 3:
+            sys.exit("usage: agent.py relay PORT")
+        relay(sys.argv[2])
     elif cmd == "watchdog":
         watchdog()
     elif cmd == "status":
