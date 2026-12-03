@@ -7,7 +7,7 @@
 | `internal/google` | OAuth 2.0 for installed apps: PKCE, a loopback server on 127.0.0.1, pasting the address on phones; refreshing tokens; finding the Colab extension's client in editors |
 | `internal/colab` | Colab's API: runtimes (`colaboratory.googleapis.com/v1beta/runtimes`), compute units (`colab.pa.googleapis.com/v1/user-info`), a runtime's resources; and runtime transport over `/colab/ssh` or `/colab/tty` |
 | `internal/agent` | `agent.py`, which runs on the runtime, and the calls to it |
-| `internal/tunnel` | Local TCP listeners on 127.0.0.1 with SSH channels or the terminal mux |
+| `internal/tunnel` | Local TCP listeners on 127.0.0.1 with SSH channels, the terminal mux, or the HTTPS port proxy in `internal/core` |
 | `internal/hf` | a Hugging Face repository's GGUF files, their quantizations, and which fits |
 | `internal/plugins` | plugins: the llama one, and those of `plugin.json` |
 | `internal/core` | accounts, sessions (a runtime and its plugin), the limits on cost; no interface |
@@ -68,6 +68,53 @@ cannot connect exits non-zero, and its bounded stderr becomes the read
 error. After the first relay works, the session uses relays for that
 runtime and generation and logs the switch once. Each connection uses one
 SSH channel. The terminal fallback is unchanged.
+
+### HTTP ports
+
+ComfyUI, web and OpenAI-compatible ports go through Colab's runtime proxy
+over HTTPS first, without SSH or `/colab/tty`. The first DNS label of the
+proxy's host starts with a port, as in `https://8080-m-s-foo.bar.prod.colab.dev`
+in the [VS Code extension's tests](https://github.com/googlecolab/colab-vscode/blob/main/src/colab/client/v1/index.unit.test.ts).
+`colab.PortURL` replaces that prefix with the forwarded port. It accepts
+only HTTPS hosts whose first label matches `^\d{1,5}-` and does not guess
+other forms. A user report from v0.1.17 showed why: ComfyUI was serving,
+but every new SSH channel stalled, including the relay's exec channel.
+
+The local listener is unchanged. Each accepted connection is served by
+`httputil.ReverseProxy` in the app. Requests get the proxy token and the
+client agent, `Host` becomes the upstream host, and the client's `X-Colab-*`
+headers, cookies and `X-Forwarded-*` are removed. `Authorization` passes,
+because OpenAI clients send their API key there. A same-origin `Origin` is
+dropped so ComfyUI does not compare it with the proxy's host. WebSocket
+upgrades pass through, and responses stream without buffering. Responses
+lose `Set-Cookie` and `X-Colab-*`. A redirect to the upstream host points
+back at the local listener. Redirects are not followed. The transport
+reuses the TLS and proxy settings of the app's HTTP client over HTTP/1.1.
+It has no overall timeout and waits 60 seconds for response headers, or 10
+minutes for OpenAI-compatible ports. Completions without streaming send
+their headers only at the end.
+
+A 401 or 403 fetches new credentials for the same runtime, stores them for
+the session and sends the request once more. Only requests without a body
+are sent again. Credentials that expire within a minute are refreshed first.
+
+Not verified on a live runtime: whether the proxy token is accepted for
+ports other than 8080. So each HTTP port is checked through its local
+listener when it opens. ComfyUI uses its `/system_stats` check. Web and API
+ports get a `GET` of their path, which passes below status 400. A failure
+falls back to the SSH or terminal forward above. Failures include DNS, TLS,
+timeouts, 401, 403, 404, 5xx, or an address without a port prefix. The log
+gives the route and the reason. The session keeps the result per port
+until the runtime or generation changes. **Retry** probes HTTPS again.
+TCP ports, including the ones a user adds, keep the SSH path. Public links,
+custom domains and Create use the same 127.0.0.1 address.
+
+Traffic through the HTTPS proxy touches the watchdog's activity file over
+an SSH connection that is already open, at most every 10 seconds. It never
+opens one. Without one, the idle limit counts GPU use and the plugin's busy
+file instead.
+
+### Other transport details
 
 An HTTP 404 or an explicitly unsupported upgrade selects the `/colab/tty`
 fallback. Google describes the terminal as a tmux-wrapped bash and removed

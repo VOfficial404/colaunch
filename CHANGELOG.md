@@ -2,6 +2,10 @@
 
 The release workflow takes a version's notes from its section here.
 
+## [0.1.18]
+
+- Forward ComfyUI, web and OpenAI-compatible ports through Colab's HTTPS runtime proxy instead of SSH channels. WebSockets, streamed responses and API keys pass through. If the proxy fails a port's first check, Colaunch uses SSH forwarding for that port and logs why. This fixes ComfyUI starting but its local address timing out when Colab's SSH channels stall.
+
 ## [0.1.17]
 
 - Forward ports through the SSH command channel when Colab leaves direct port forwarding unanswered for 8 seconds or refuses it. `agent.py relay` carries each connection on the runtime, and the session keeps using it for that runtime. This fixes ComfyUI starting but its local address failing with “context deadline exceeded”.

@@ -46,6 +46,13 @@ func forwardPosts(t *testing.T, m *Manager) func(func() bool) {
 
 func forwardProxy(t *testing.T, dial func(ssh.NewChannel)) *httptest.Server {
 	t.Helper()
+	proxy := httptest.NewTLSServer(sshProxyHandler(t, dial))
+	t.Cleanup(proxy.Close)
+	return proxy
+}
+
+func sshProxyHandler(t *testing.T, dial func(ssh.NewChannel)) http.Handler {
+	t.Helper()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +63,7 @@ func forwardProxy(t *testing.T, dial func(ssh.NewChannel)) *httptest.Server {
 	}
 	cfg := &ssh.ServerConfig{NoClientAuth: true}
 	cfg.AddHostKey(host)
-	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/colab/ssh" {
 			t.Errorf("unexpected proxy path %s", r.URL.Path)
 			http.NotFound(w, r)
@@ -79,9 +86,7 @@ func forwardProxy(t *testing.T, dial func(ssh.NewChannel)) *httptest.Server {
 		for ch := range channels {
 			go dial(ch)
 		}
-	}))
-	t.Cleanup(proxy.Close)
-	return proxy
+	})
 }
 
 func sendForward(t *testing.T, ch ssh.NewChannel, target string) {

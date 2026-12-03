@@ -438,12 +438,17 @@ func (m *Manager) dialForward(ctx context.Context, s *Session, a *Account, gen, 
 	return mux.DialPort(ctx, port)
 }
 
-// sshTraffic keeps the idle watchdog informed now that SSH forwarding
-// bypasses the agent mux. Only traffic counts, at most once per 10 seconds.
+// sshTraffic keeps the idle watchdog informed now that SSH forwarding and
+// the HTTPS port proxy bypass the agent mux. Only traffic counts, at most
+// once per 10 seconds. The touch uses an open SSH connection and never
+// opens one: HTTPS forwarding must not depend on SSH. Without a usable
+// command channel (no SSH, the terminal fallback, or a dropped connection)
+// the touch is skipped, and the idle limit relies on GPU use and the
+// plugin's busy file instead.
 func (m *Manager) sshTraffic(s *Session) {
 	s.mu.Lock()
 	sh, ok := s.shell.(*colab.SSH)
-	if !ok || time.Since(s.lastTraffic) < 10*time.Second {
+	if !ok || !colab.Alive(sh) || time.Since(s.lastTraffic) < 10*time.Second {
 		s.mu.Unlock()
 		return
 	}

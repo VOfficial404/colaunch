@@ -102,6 +102,13 @@ type Session struct {
 	relay    bool
 	relayGen int
 	relayRID string
+	// httpsRoutes is, by remote port, whether HTTP ports use Colab's HTTPS
+	// port proxy or SSH, for runtime httpsRID in generation httpsGen.
+	httpsRoutes map[int]int
+	httpsGen    int
+	httpsRID    string
+	// connRefresh lets one request at a time fetch new proxy credentials.
+	connRefresh sync.Mutex
 }
 
 // muxDial is a tunnel being opened.
