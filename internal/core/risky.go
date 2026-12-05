@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"colaunch/internal/agent"
+	"colaunch/internal/colab"
+	"colaunch/internal/i18n"
 	"colaunch/internal/plugins"
 )
 
@@ -77,20 +79,25 @@ func Shareable(k plugins.PortKind) bool {
 	return k == plugins.PortWeb || k == plugins.PortOpenAI || k == plugins.PortComfy
 }
 
-// PublicLink is a port of a runtime reachable from the internet through a
-// Cloudflare quick tunnel. It's kept nowhere: after a restart the tunnel
-// is closed, and a new link has to be made.
+// PublicLink tracks a Cloudflare quick tunnel, independently of its latest
+// public check. The app keeps it in memory for the lifetime of the session.
 type PublicLink struct {
 	Remote int
-	// URL is the link, "" until it's made.
-	URL      string
-	Starting bool
+	URL    string
+	// Err is the latest startup, check or stop diagnostic.
 	Err      string
-	cancel   context.CancelFunc
+	Starting bool
+	Checking bool
+	Stopping bool
+	Verified bool
+
+	port       plugins.Port
+	cancel     context.CancelFunc
+	launchDone <-chan struct{}
 }
 
-// Live reports whether the link is up, or on its way.
-func (l *PublicLink) Live() bool { return l != nil && (l.Starting || l.URL != "") }
+// Live reports whether the tunnel may still be running or starting.
+func (l *PublicLink) Live() bool { return l != nil && (l.Starting || l.URL != "" || l.Stopping) }
 
 // PublicLink is the public link of a port of the session's runtime, nil
 // for none.
@@ -130,6 +137,14 @@ func (m *Manager) StartPublicLink(s *Session, remote int) error {
 			break
 		}
 	}
+	if port == nil && s.Result != nil {
+		for _, p := range s.Result.Ports {
+			if p.Remote == remote {
+				port = &p
+				break
+			}
+		}
+	}
 	if port == nil {
 		return fmt.Errorf("the runtime serves no port %d", remote)
 	}
@@ -146,77 +161,179 @@ func (m *Manager) StartPublicLink(s *Session, remote int) error {
 	if a == nil {
 		return errors.New("no account")
 	}
+	gen, live := s.liveGeneration()
+	if !live {
+		return errReplaced
+	}
 	ctx, cancel := context.WithCancel(m.ctx)
-	l := &PublicLink{Remote: remote, Starting: true, cancel: cancel}
+	done := make(chan struct{})
+	l := &PublicLink{Remote: remote, Starting: true, port: *port, cancel: cancel, launchDone: done}
 	if s.Public == nil {
 		s.Public = map[int]*PublicLink{}
 	}
 	s.Public[remote] = l
 	title := s.Title()
-	m.logf(s, "Making a public link to port %d…", remote)
+	m.logf(s, "%s", i18n.F("share.launch_port", remote))
 	go func() {
+		defer close(done)
 		defer cancel()
-		sh, err := m.shellOf(ctx, s, a)
-		url := ""
-		if err == nil {
-			url, err = openShare(ctx, sh, remote)
+		shellCtx, shellCancel := context.WithTimeout(ctx, 30*time.Second)
+		sh, err := m.shellOfGeneration(shellCtx, s, a, gen)
+		shellCancel()
+		base := ""
+		if err != nil {
+			err = errors.New(i18n.F("share.runtime_unavailable", errText(err)))
+		} else {
+			base, err = openShare(ctx, sh, remote)
+			if base != "" && !agent.ValidShareURL(base) {
+				base, err = "", errors.New(i18n.T("share.invalid_address"))
+			}
+		}
+		if base == "" && err == nil {
+			err = errors.New(i18n.T("share.invalid_address"))
+		}
+		var cleanupErr error
+		if sh != nil && (base == "" || ctx.Err() != nil) {
+			cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+			cleanupErr = stopShare(cleanup, sh, remote)
+			stop()
 		}
 		if ctx.Err() != nil {
-			// Closed while it opened: make sure nothing is left.
-			if sh != nil {
-				sctx, scancel := context.WithTimeout(context.Background(), 30*time.Second)
-				stopShare(sctx, sh, remote)
-				scancel()
-			}
 			return
 		}
-		if err != nil {
-			m.logf(s, "✗ Public link to port %d: %s", remote, errText(err))
-		} else {
-			m.logf(s, "Public link to port %d: %s — anyone with it can reach the port.", remote, url)
+		if base == "" {
+			m.Post(func() {
+				if s.Public[remote] != l || l.Stopping {
+					return
+				}
+				// Keep the existing Cancel action if remote cleanup is uncertain.
+				l.Starting = cleanupErr != nil
+				if cleanupErr != nil {
+					err = errors.Join(err, errors.New(i18n.F("share.close_unconfirmed", errText(cleanupErr))))
+				}
+				m.reportPublicLink(s, l, title, "error", errText(err))
+			})
+			return
 		}
 		m.Post(func() {
-			if s.Public[remote] != l {
+			if s.Public[remote] != l || l.Stopping {
 				return
 			}
-			l.Starting = false
-			if err != nil {
-				l.Err = errText(err)
-				m.Notify("error", title, l.Err)
-				return
-			}
-			l.URL = url
+			l.URL, l.Starting, l.Checking = base, false, true
+			m.logf(s, "%s", i18n.F("share.address_assigned", remote, base))
+		})
+		m.checkPublicLink(ctx, s, l, title, base, *port, err, func(context.Context) (colab.Transport, error) {
+			return sh, nil
 		})
 	}()
 	return nil
+}
+
+// CheckPublicLink repeats the check of an assigned URL without restarting
+// the tunnel. Call it from the main thread.
+func (m *Manager) CheckPublicLink(s *Session, remote int) {
+	l := s.Public[remote]
+	if l == nil || l.URL == "" || l.Checking || l.Stopping || !m.Settings.Risky.PublicLinks || s.Phase != PhaseRunning {
+		return
+	}
+	ctx, cancel := context.WithCancel(m.ctx)
+	l.cancel, l.Checking, l.Verified = cancel, true, false
+	base, port, a, title := l.URL, l.port, m.Account(s.Account), s.Title()
+	go func() {
+		defer cancel()
+		m.checkPublicLink(ctx, s, l, title, base, port, nil, func(ctx context.Context) (colab.Transport, error) {
+			if a == nil {
+				return nil, errors.New(i18n.T("share.account_missing"))
+			}
+			return m.shellOf(ctx, s, a)
+		})
+	}()
+}
+
+func (m *Manager) checkPublicLink(ctx context.Context, s *Session, l *PublicLink, title, base string, port plugins.Port, startupErr error, shell func(context.Context) (colab.Transport, error)) {
+	status, err := checkPublicShare(ctx, base, port, shell)
+	if ctx.Err() != nil {
+		return
+	}
+	m.Post(func() {
+		if s.Public[port.Remote] != l || l.Stopping {
+			return
+		}
+		l.Checking, l.Verified = false, err == nil
+		if err != nil {
+			m.reportPublicLink(s, l, title, "error", errText(errors.Join(startupErr, err)))
+			return
+		}
+		key := "share.public_answered"
+		if port.Kind == plugins.PortComfy {
+			key = "share.comfy_answered"
+		} else if status >= 300 {
+			key = "share.redirect_answered"
+		}
+		m.reportPublicLink(s, l, title, "success", i18n.F(key, status))
+	})
+}
+
+func (m *Manager) reportPublicLink(s *Session, l *PublicLink, title, kind, message string) {
+	l.Err = ""
+	if kind == "error" {
+		l.Err = message
+	}
+	m.logf(s, "%s", i18n.F("share.port_diagnostic", l.Remote, message))
+	m.Notify(kind, title, message)
 }
 
 // StopPublicLink closes the public link of a port. Call it from the main
 // thread.
 func (m *Manager) StopPublicLink(s *Session, remote int) {
 	l := s.Public[remote]
-	if l == nil {
+	if l == nil || l.Stopping {
 		return
 	}
-	delete(s.Public, remote)
 	if l.cancel != nil {
 		l.cancel()
 	}
-	a := m.Account(s.Account)
-	if a == nil || s.Ended() {
+	s.mu.Lock()
+	hasRuntime := s.rid != "" || s.shell != nil
+	s.mu.Unlock()
+	if !l.Live() || s.Ended() || !hasRuntime {
+		delete(s.Public, remote)
 		return
 	}
-	m.logf(s, "Closing the public link to port %d.", remote)
+	l.Stopping, l.Checking = true, false
+	a, done, title := m.Account(s.Account), l.launchDone, s.Title()
+	gen, _ := s.liveGeneration()
+	m.logf(s, "%s", i18n.F("share.closing_port", remote))
 	go func() {
 		ctx, cancel := context.WithTimeout(m.ctx, time.Minute)
 		defer cancel()
-		sh, err := m.shellOf(ctx, s, a)
-		if err == nil {
-			err = stopShare(ctx, sh, remote)
+		if done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+			}
 		}
-		if err != nil {
-			m.logf(s, "✗ Closing the public link to port %d: %s", remote, errText(err))
+		var err error
+		if a == nil {
+			err = errors.New(i18n.T("share.account_missing"))
+		} else {
+			var sh colab.Transport
+			sh, err = m.shellOfGeneration(ctx, s, a, gen)
+			if err == nil {
+				err = stopShare(ctx, sh, remote)
+			}
 		}
+		m.Post(func() {
+			if s.Public[remote] != l {
+				return
+			}
+			if err == nil {
+				delete(s.Public, remote)
+				return
+			}
+			l.Stopping, l.Verified = false, false
+			m.reportPublicLink(s, l, title, "error", i18n.F("share.close_unconfirmed", errText(err)))
+		})
 	}()
 }
 

@@ -94,42 +94,47 @@ func (a *App) portsPage(c *ui.Context) {
 						continue
 					}
 					shown++
-					ui.Row(c.Key(f)).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
-						ui.Text(c, f.Port.Name).Bold().Width(140).SingleLine().Ellipsis("…")
-						if f.Err != "" {
-							ui.Text(c, f.Err).TextColor(t.Danger).Grow(1)
-						} else {
-							ui.Text(c, i18n.F("ports.mapping", f.ListeningAddress(), f.Port.Remote)).Font("monospace").FontSize(13).Selectable().Grow(1)
-							if f.Port.Kind == plugins.PortComfy {
-								a.forwardHealth(c.Key("health"), s, f)
-							}
-							if f.Address() != "" {
-								ui.Text(c, i18n.F("ports.conns", f.Conns())).FontSize(12).TextColor(t.TextMuted)
-								if iconButton(c, iconCopy, i18n.T("copy")).Clicked() {
-									a.copyText(f.Address())
+					ui.Column(c.Key(f)).Gap(6).Children(func() {
+						ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+							ui.Text(c, f.Port.Name).Bold().Width(140).SingleLine().Ellipsis("…")
+							if f.Err != "" {
+								ui.Text(c, f.Err).TextColor(t.Danger).Grow(1)
+							} else {
+								ui.Text(c, i18n.F("ports.mapping", f.ListeningAddress(), f.Port.Remote)).Font("monospace").FontSize(13).Selectable().Grow(1)
+								if f.Port.Kind == plugins.PortComfy {
+									a.forwardHealth(c.Key("health"), s, f)
 								}
-								if iconButton(c, iconExternal, i18n.T("open")).Clicked() {
-									openURL(f.URL())
+								if f.Address() != "" {
+									ui.Text(c, i18n.F("ports.conns", f.Conns())).FontSize(12).TextColor(t.TextMuted)
+									if iconButton(c, iconCopy, i18n.T("copy")).Clicked() {
+										a.copyText(f.Address())
+									}
+									if iconButton(c, iconExternal, i18n.T("open")).Clicked() {
+										openURL(f.URL())
+									}
 								}
 							}
-						}
-						if f.Extra {
-							if iconButton(c, iconTrash, i18n.T("remove")).Clicked() {
-								id, fw := s.ID, f
-								a.undoable(i18n.T("ports.removed"),
-									func() { p.hidden[fw] = true },
-									func() { delete(p.hidden, fw) },
-									func() {
-										delete(p.hidden, fw)
-										if s := a.m.Session(id); s != nil {
-											a.m.RemoveForward(s, fw)
-										}
-									})
+							if f.Extra {
+								if iconButton(c, iconTrash, i18n.T("remove")).Clicked() {
+									id, fw := s.ID, f
+									a.undoable(i18n.T("ports.removed"),
+										func() { p.hidden[fw] = true },
+										func() { delete(p.hidden, fw) },
+										func() {
+											delete(p.hidden, fw)
+											if s := a.m.Session(id); s != nil {
+												a.m.RemoveForward(s, fw)
+											}
+										})
+								}
 							}
-						}
+						})
+						a.publicLink(c, s, f.Port)
 					})
 				}
-				if shown == 0 {
+				unforwarded := unforwardedPorts(s)
+				a.unforwardedLinks(c, s, unforwarded)
+				if shown == 0 && len(unforwarded) == 0 {
 					ui.Text(c, i18n.T("ports.empty")).TextColor(t.TextMuted).FontSize(13)
 				}
 			})
@@ -193,4 +198,5 @@ func (a *App) portsPage(c *ui.Context) {
 			})
 		})
 	}, nil)
+	a.shareDialog(c)
 }

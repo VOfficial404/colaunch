@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	"colaunch/internal/colab"
@@ -41,13 +42,10 @@ type ForwardState struct {
 	Verified bool
 	CheckErr string
 
-	f          *tunnel.Forward
-	checkedSSH *colab.SSH
-	// https serves an HTTP port through Colab's HTTPS port proxy; viaHTTPS
-	// is set when the last passed check went through it.
-	https    *httpsProxy
-	viaHTTPS bool
-	probing  bool
+	f             *tunnel.Forward
+	checkedSSH    *colab.SSH
+	kernel        *kernelForwards
+	checkedKernel *kernelLink
 }
 
 // ListeningAddress is where the local listener accepted connections.
@@ -60,8 +58,11 @@ func (f *ForwardState) ListeningAddress() string {
 
 // Address is the local service address once its required check has passed.
 func (f *ForwardState) Address() string {
-	if f.Port.Kind == plugins.PortComfy && (!f.Verified || (f.checkedSSH != nil && !colab.Alive(f.checkedSSH))) {
-		return ""
+	if f.Port.Kind == plugins.PortComfy {
+		if !f.Verified || (f.checkedSSH != nil && !colab.Alive(f.checkedSSH)) ||
+			(f.kernel != nil && f.kernel.active() != f.checkedKernel) {
+			return ""
+		}
 	}
 	return f.ListeningAddress()
 }
@@ -82,9 +83,14 @@ func (f *ForwardState) URL() string {
 	return ""
 }
 
-// forwardAll opens local listeners. A ComfyUI listener is checked separately
-// so a blocked remote port does not delay or fail runtime deployment.
+// forwardAll opens local listeners. HTTP checks run separately so a blocked
+// remote port does not delay or fail runtime deployment.
 func (m *Manager) forwardAll(s *Session, a *Account, gen int, ports, extra []plugins.Port) {
+	m.forwardPorts(s, a, gen, ports, extra, false)
+}
+
+// legacyHTTP lets the SSH fixtures exercise ComfyUI checks on TCP forwarding.
+func (m *Manager) forwardPorts(s *Session, a *Account, gen int, ports, extra []plugins.Port, legacyHTTP bool) {
 	dial := tunnel.ForwardDialFunc(func(ctx context.Context, port int) (io.ReadWriteCloser, error) {
 		conn, err := m.dialForward(ctx, s, a, gen, port)
 		if err == nil && !s.currentGeneration(gen) {
@@ -93,6 +99,21 @@ func (m *Manager) forwardAll(s *Session, a *Account, gen int, ports, extra []plu
 		}
 		return conn, err
 	})
+	var k *kernelForwards
+	if !legacyHTTP {
+		var relayPorts []int
+		for _, port := range ports {
+			if httpPort(port.Kind) && !slices.Contains(relayPorts, port.Remote) {
+				relayPorts = append(relayPorts, port.Remote)
+			}
+		}
+		if len(relayPorts) > 0 {
+			k = m.kernelForwards(s, a, gen, relayPorts)
+			if k == nil {
+				return
+			}
+		}
+	}
 	var states []*ForwardState
 	for i, p := range append(slices.Clone(ports), extra...) {
 		if !s.currentGeneration(gen) || m.ctx.Err() != nil {
@@ -100,26 +121,21 @@ func (m *Manager) forwardAll(s *Session, a *Account, gen int, ports, extra []plu
 		}
 		fs := &ForwardState{Port: p, Extra: i >= len(ports)}
 		var portDial tunnel.ForwardDialer = dial
-		if httpPort(p.Kind) {
-			// HTTP ports try Colab's HTTPS port proxy first; TCP ports, and
-			// HTTP ports whose probe failed, keep the SSH or terminal path.
-			x := m.newHTTPSProxy(s, a, gen, p)
-			fs.https = x
+		if k != nil && !fs.Extra && httpPort(p.Kind) {
+			fs.kernel = k
 			portDial = tunnel.ForwardDialFunc(func(ctx context.Context, port int) (io.ReadWriteCloser, error) {
-				if s.httpsRoute(gen, port) == routeSSH {
-					return dial(ctx, port)
+				conn, err := m.dialKernelForward(ctx, s, k, port)
+				if err != nil {
+					return nil, err
 				}
-				if !s.currentGeneration(gen) {
-					return nil, errReplaced
-				}
-				return x.dial(), nil
+				return conn, nil
 			})
 		}
 		local := fmt.Sprintf("127.0.0.1:%d", p.Local)
 		opts := tunnel.ForwardOptions{
 			OnDialError: func(err error) {
 				m.logf(s, "%s", i18n.F("transport.forward_error", p.Remote, errText(err)))
-				if p.Kind == plugins.PortComfy {
+				if fs.kernel == nil && p.Kind == plugins.PortComfy {
 					m.Post(func() {
 						if m.hasForward(s, fs, gen) && fs.Verified && fs.f.LastDialError() != nil {
 							fs.Verified, fs.CheckErr = false, errText(fs.f.LastDialError())
@@ -127,10 +143,16 @@ func (m *Manager) forwardAll(s *Session, a *Account, gen int, ports, extra []plu
 					})
 				}
 			},
-			OnTraffic: func() { m.sshTraffic(s) },
 		}
-		if p.Kind == plugins.PortComfy {
-			opts.DialTimeout = comfyDialTimeout
+		if fs.kernel != nil {
+			// Activity for this route belongs to the runtime relay, outside
+			// the session's SSH control gate.
+			opts.DialTimeout = kernelDialTimeout
+		} else {
+			opts.OnTraffic = func() { m.sshTraffic(s) }
+			if p.Kind == plugins.PortComfy {
+				opts.DialTimeout = comfyDialTimeout
+			}
 		}
 		f, err := tunnel.Listen(local, p.Remote, portDial, opts)
 		if err != nil {
@@ -158,8 +180,13 @@ func (m *Manager) forwardAll(s *Session, a *Account, gen int, ports, extra []plu
 			return
 		}
 		s.Forwards = append(s.Forwards, states...)
+		if k != nil {
+			m.checkKernelForwards(s, k, states)
+		}
 		for _, f := range states {
-			m.checkForward(s, f, gen)
+			if f.kernel == nil {
+				m.checkForward(s, f, gen)
+			}
 		}
 	})
 }
@@ -189,14 +216,10 @@ func (m *Manager) restoreForwards(s *Session, a *Account, gen int) {
 }
 
 // RetryForward checks the existing listener again, reconnecting the remote
-// transport if needed when the request reaches the listener. A port that
-// fell back to SSH tries the HTTPS proxy again first.
+// transport if needed.
 func (m *Manager) RetryForward(s *Session, f *ForwardState) {
 	if s.Phase == PhaseRunning {
 		if gen, live := s.liveGeneration(); live && m.hasForward(s, f, gen) {
-			if f.https != nil && !f.Checking && !f.probing {
-				s.setHTTPSRoute(gen, f.Port.Remote, routeProbe)
-			}
 			m.checkForward(s, f, gen)
 		}
 	}
@@ -206,35 +229,22 @@ func (m *Manager) hasForward(s *Session, f *ForwardState, gen int) bool {
 	return m.ctx.Err() == nil && s.currentGeneration(gen) && slices.Contains(s.Forwards, f)
 }
 
+func httpPort(kind plugins.PortKind) bool {
+	return kind == plugins.PortComfy || kind == plugins.PortWeb || kind == plugins.PortOpenAI
+}
+
 func (m *Manager) checkForward(s *Session, f *ForwardState, gen int) {
-	if f.Port.Kind != plugins.PortComfy {
-		m.probeHTTPS(s, f, gen)
+	if f.kernel != nil {
+		m.checkKernelForwards(s, f.kernel, []*ForwardState{f})
 		return
 	}
-	if f.f == nil || f.Checking {
+	if f.f == nil || f.Checking || f.Port.Kind != plugins.PortComfy {
 		return
 	}
 	f.Checking, f.Verified, f.CheckErr = true, false, ""
 	go func() {
 		client := comfy.New("http://" + f.f.Local)
 		client.HTTP = localForwardHTTP
-		if f.https != nil && s.httpsRoute(gen, f.Port.Remote) != routeSSH {
-			// The check reaches ComfyUI through the local listener and
-			// the HTTPS proxy, as every other client of the port does.
-			if m.probeHTTPSPort(s, f, gen, client.Ready) == nil {
-				m.Post(func() {
-					if !m.hasForward(s, f, gen) {
-						return
-					}
-					f.Checking, f.checkedSSH, f.viaHTTPS, f.Verified = false, nil, true, true
-					m.comfyReady(s, f)
-				})
-				return
-			}
-			if !s.currentGeneration(gen) || m.ctx.Err() != nil {
-				return
-			}
-		}
 		ctx, cancel := context.WithTimeout(m.ctx, comfyCheckTimeout)
 		defer cancel()
 		clientSSH := s.forwardSSH()
@@ -247,19 +257,12 @@ func (m *Manager) checkForward(s *Session, f *ForwardState, gen int) {
 				err = client.Ready(ctx)
 			}
 		}
-		var requestErr *url.Error
-		if errors.As(err, &requestErr) {
-			// A channel refusal resets the local HTTP connection. Keep the
-			// remote dial error so the user can see why it reset.
-			if dialErr := f.f.LastDialError(); dialErr != nil {
-				err = dialErr
-			}
-		}
+		err = f.forwardCheckError(err)
 		m.Post(func() {
 			if !m.hasForward(s, f, gen) {
 				return
 			}
-			f.Checking, f.checkedSSH, f.viaHTTPS = false, clientSSH, false
+			f.Checking, f.checkedSSH = false, clientSSH
 			if replacement := s.forwardSSH(); replacement != clientSSH && replacement != nil && colab.Alive(replacement) {
 				m.checkForward(s, f, gen)
 				return
@@ -276,6 +279,136 @@ func (m *Manager) checkForward(s *Session, f *ForwardState, gen int) {
 			m.comfyReady(s, f)
 		})
 	}()
+}
+
+func (m *Manager) checkKernelForwards(s *Session, k *kernelForwards, states []*ForwardState) {
+	var pending []*ForwardState
+	for _, f := range states {
+		if f.kernel == k && f.f != nil && !f.Checking {
+			f.Checking, f.Verified, f.CheckErr = true, false, ""
+			pending = append(pending, f)
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(k.ctx, kernelDialTimeout)
+		link, err := m.acquireKernel(ctx, s, k)
+		cancel()
+		for _, f := range pending {
+			if err != nil {
+				m.finishKernelCheck(s, f, nil, err)
+				continue
+			}
+			go func() {
+				ctx, cancel := context.WithTimeout(k.ctx, comfyCheckTimeout)
+				defer cancel()
+				m.finishKernelCheck(s, f, link, f.checkHTTP(ctx))
+			}()
+		}
+	}()
+}
+
+func (m *Manager) finishKernelCheck(s *Session, f *ForwardState, link *kernelLink, err error) {
+	k := f.kernel
+	m.Post(func() {
+		if !k.current(s) || !m.hasForward(s, f, k.gen) {
+			return
+		}
+		f.Checking, f.checkedKernel = false, link
+		// A loopback probe can only verify the relay it started on. If a
+		// client opened a replacement in the meantime, check it separately.
+		if active := k.active(); active != nil && active != link {
+			m.checkForward(s, f, k.gen)
+			return
+		}
+		if err == nil && !link.alive() {
+			err = errors.New(i18n.T("forward.kernel_disconnected"))
+		}
+		f.CheckErr = errText(err)
+		if err != nil {
+			key := "forward.http_check_failed"
+			if f.Port.Kind == plugins.PortComfy {
+				key = "forward.check_failed"
+			}
+			m.logf(s, "%s", i18n.F(key, f.f.Local, f.CheckErr))
+			return
+		}
+		f.Verified = true
+		if f.Port.Kind == plugins.PortComfy {
+			m.comfyReady(s, f)
+		}
+	})
+}
+
+func (f *ForwardState) checkHTTP(ctx context.Context) error {
+	base := "http://" + f.f.Local
+	if f.Port.Kind == plugins.PortComfy {
+		client := comfy.New(base)
+		client.HTTP = localForwardHTTP
+		return f.forwardCheckError(client.Ready(ctx))
+	}
+	path := "/" + strings.TrimPrefix(f.Port.Path, "/")
+	if f.Port.Kind == plugins.PortOpenAI && path == "/" {
+		path = "/v1/models"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := localForwardHTTP.Do(req)
+	if err != nil {
+		return f.forwardCheckError(err)
+	}
+	// The status belongs to the app. Even an authenticated endpoint
+	// or a missing path proves HTTP traffic reached the runtime port.
+	resp.Body.Close()
+	return nil
+}
+
+func (f *ForwardState) forwardCheckError(err error) error {
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		if dialErr := f.f.LastDialError(); dialErr != nil {
+			return dialErr
+		}
+	}
+	return err
+}
+
+func (m *Manager) observeKernelForwards(s *Session, k *kernelForwards, link *kernelLink) {
+	m.Post(func() {
+		if !k.current(s) || k.active() != link {
+			return
+		}
+		var stale []*ForwardState
+		for _, f := range s.Forwards {
+			if f.kernel == k && f.checkedKernel != link {
+				stale = append(stale, f)
+			}
+		}
+		m.checkKernelForwards(s, k, stale)
+	})
+	select {
+	case <-k.ctx.Done():
+		return
+	case <-link.Done():
+	}
+	m.Post(func() {
+		if !k.current(s) {
+			return
+		}
+		var verified []*ForwardState
+		for _, f := range s.Forwards {
+			if f.kernel == k && f.checkedKernel == link && f.Verified {
+				verified = append(verified, f)
+			}
+		}
+		// A verified port gets one automatic recovery check. A relay that
+		// repeatedly fails before verifying cannot loop here.
+		m.checkKernelForwards(s, k, verified)
+	})
 }
 
 func (m *Manager) comfyReady(s *Session, f *ForwardState) {
@@ -306,8 +439,7 @@ func (m *Manager) observeSSHForwards(s *Session, transport colab.Transport, gen 
 			return
 		}
 		for _, f := range s.Forwards {
-			// A port verified through the HTTPS proxy does not use SSH.
-			if f.checkedSSH != sh && !(f.viaHTTPS && f.Verified) {
+			if f.kernel == nil && f.checkedSSH != sh {
 				m.checkForward(s, f, gen)
 			}
 		}

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"colaunch/internal/i18n"
 )
 
 // A log as cloudflared 2025.x writes it to stderr, after the script's
@@ -72,7 +74,7 @@ func TestWaitShare(t *testing.T) {
 	_, err = waitShare(ctx, func(context.Context) (string, error) {
 		return "@@SHARE m1@@\n@@SHARE-RUN m1@@\n2025-08-25T03:14:07Z INF Requesting new quick Tunnel on trycloudflare.com...\n", nil
 	}, "m1")
-	if err == nil || !strings.Contains(err.Error(), "no address") {
+	if err == nil || err.Error() != i18n.T("share.api_unconfirmed") {
 		t.Errorf("no address: %v", err)
 	}
 	_, err = waitShare(ctx, func(context.Context) (string, error) {
@@ -85,6 +87,95 @@ func TestWaitShare(t *testing.T) {
 	cancel()
 	if _, err := waitShare(cctx, func(context.Context) (string, error) { return "", context.Canceled }, "m1"); !errors.Is(err, context.Canceled) {
 		t.Errorf("canceled: %v", err)
+	}
+}
+
+func TestShareStartupStages(t *testing.T) {
+	const start = "@@SHARE run@@\n"
+	const download = start + "@@SHARE-DOWNLOAD run@@\n"
+	const run = download + "@@SHARE-RUN run@@\n"
+	const address = "https://assigned.trycloudflare.com"
+	const announcement = "2025-08-25T03:14:09Z INF |  " + address + "   |\n"
+	for _, tc := range []struct {
+		name, log, stage, url, detail string
+	}{
+		{"before launch", start + "ERROR: bad port", "share.process_unconfirmed", "", "bad port"},
+		{"download", download + "ERROR: checksum mismatch", "share.download_unconfirmed", "", "checksum mismatch"},
+		{"exec", run + "@@SHARE-EXIT run 127@@", "share.api_not_seen", "", "127"},
+		{"quick tunnel API", run + "time ERR https://api.trycloudflare.com/tunnel: timeout\n@@SHARE-EXIT run 1@@", "share.api_unconfirmed", "", "timeout"},
+		{"edge connection", run + announcement + "time ERR Failed to dial a quic connection\n@@SHARE-EXIT run 1@@", "share.edge_unconfirmed", address, "quic"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url, err := waitShare(context.Background(), func(context.Context) (string, error) { return tc.log, nil }, "run")
+			if url != tc.url || err == nil || !strings.Contains(err.Error(), i18n.T(tc.stage)) || !strings.Contains(err.Error(), tc.detail) {
+				t.Fatalf("got URL %q and error %v", url, err)
+			}
+		})
+	}
+}
+
+func TestOpenShareKeepsAddressWhenRegistrationIsUnconfirmed(t *testing.T) {
+	oldConnect := shareConnect
+	shareConnect = 5 * time.Millisecond
+	t.Cleanup(func() { shareConnect = oldConnect })
+	const address = "https://assigned.trycloudflare.com"
+	sh := &shareLaunchTransport{t: t, address: address}
+	url, err := OpenShare(context.Background(), sh, 8188)
+	if url != address || err == nil || !strings.Contains(err.Error(), i18n.T("share.edge_unconfirmed")) {
+		t.Fatalf("got URL %q and error %v", url, err)
+	}
+}
+
+type shareLaunchTransport struct {
+	t             *testing.T
+	address, mark string
+}
+
+func (t *shareLaunchTransport) Upload(_ context.Context, path string, script []byte) error {
+	if path != PluginDir(ShareID(8188))+"/run.sh" || !strings.Contains(string(script), `--url "http://127.0.0.1:$S_PORT"`) {
+		t.t.Fatalf("unexpected upload to %q", path)
+	}
+	line := strings.SplitN(string(script), "\n", 3)[1]
+	t.mark = strings.TrimPrefix(strings.TrimSuffix(line, "'"), "S_MARK='")
+	return nil
+}
+
+func (t *shareLaunchTransport) Run(_ context.Context, cmd string) (string, int, error) {
+	switch {
+	case strings.Contains(cmd, "'prepare' 'share-8188'"), strings.Contains(cmd, "run share-8188"):
+		return "", 0, nil
+	case strings.Contains(cmd, "logs share-8188 200"):
+		return "@@SHARE " + t.mark + "@@\n@@SHARE-RUN " + t.mark + "@@\n2025-08-25T03:14:09Z INF |  " + t.address + "  |\ntime ERR Failed to connect to edge\n", 0, nil
+	default:
+		t.t.Fatalf("unexpected command %q", cmd)
+		return "", 1, nil
+	}
+}
+
+func (*shareLaunchTransport) Close() error          { return nil }
+func (*shareLaunchTransport) Done() <-chan struct{} { return nil }
+
+func TestShareURLMustComeFromAddressAnnouncement(t *testing.T) {
+	for _, raw := range []string{
+		"http://good.trycloudflare.com", "https://api.trycloudflare.com", "https://good.trycloudflare.com.evil.example",
+		"https://good.trycloudflare.com@evil.example", "https://good.trycloudflare.com:443",
+		"https://good.trycloudflare.com/x", "https://good.trycloudflare.com?key=test", "https://good.trycloudflare.com#fragment",
+		"https://a.b.trycloudflare.com", "https://-bad.trycloudflare.com", "https://good.trycloudflare.com\n",
+	} {
+		if ValidShareURL(raw) {
+			t.Errorf("accepted %q", raw)
+		}
+		log := "@@SHARE run@@\n@@SHARE-RUN run@@\n2025-08-25T03:14:09Z INF |  " + raw + "   |\n"
+		if st := ParseShare(log, "run"); st.URL != "" {
+			t.Errorf("extracted %q from %q", st.URL, raw)
+		}
+	}
+	if !ValidShareURL("https://assigned.trycloudflare.com") {
+		t.Fatal("rejected a valid quick tunnel origin")
+	}
+	log := "@@SHARE run@@\n@@SHARE-RUN run@@\ntime ERR failed at https://not-assigned.trycloudflare.com\n"
+	if st := ParseShare(log, "run"); st.URL != "" {
+		t.Fatalf("accepted URL from an error: %+v", st)
 	}
 }
 

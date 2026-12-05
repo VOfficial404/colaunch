@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"colaunch/internal/colab"
+	"colaunch/internal/i18n"
 )
 
 // shareScript runs cloudflared's quick tunnel to a port of the runtime,
@@ -33,13 +35,17 @@ const SharePrefix = "share-"
 // log are in its folder, which only its owner opens.
 func ShareID(port int) string { return fmt.Sprintf("%s%d", SharePrefix, port) }
 
-// How long a public link may take: to download cloudflared, then, once it
-// runs, to print its address.
+// Bound each stage independently. After an address is printed, allow a
+// short registration window before handing the address to the app anyway.
 var (
+	shareStart    = 20 * time.Second
 	shareDownload = 5 * time.Minute
 	shareTimeout  = 60 * time.Second
+	shareConnect  = 12 * time.Second
 	sharePoll     = 2 * time.Second
 )
+
+const shareCommandTimeout = 30 * time.Second
 
 // ShareScript is the script that runs the public link to port, which
 // marks its lines in the log with mark.
@@ -51,103 +57,192 @@ func ShareScript(port int, mark string) string {
 func unix(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
 
 var (
-	quickURL = regexp.MustCompile(`https://([a-z0-9-]+)\.trycloudflare\.com\b`)
-	errLine  = regexp.MustCompile(`(?m)^ERROR: (.*)$`)
+	quickURL     = regexp.MustCompile(`^https://([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.trycloudflare\.com$`)
+	quickAddress = regexp.MustCompile(`\bINF\s+\|\s+(https://\S+)\s+\|$`)
+	errLine      = regexp.MustCompile(`(?m)^ERROR: (.*)$`)
 )
 
-// ShareState is what a public link's log says: whether cloudflared runs,
-// its address once it printed it, and why it stopped, if it did.
-type ShareState struct {
-	Running bool
-	URL     string
-	Err     string
+// ValidShareURL accepts only the canonical origin printed by a quick tunnel.
+func ValidShareURL(raw string) bool {
+	match := quickURL.FindStringSubmatch(raw)
+	return match != nil && match[1] != "api"
 }
 
-// ParseShare reads the log of a public link's run marked mark, ignoring
-// what runs before it wrote.
+// ShareState describes the startup milestones recorded by this run.
+type ShareState struct {
+	Started, Preparing, Running, Requested, Connected bool
+	URL, Err, Exit, Detail                            string
+}
+
+// ParseShare reads only the marked run and accepts the address only from
+// cloudflared's announcement, never from an error's URL.
 func ParseShare(log, mark string) ShareState {
+	start := "@@SHARE " + mark + "@@"
+	download := "@@SHARE-DOWNLOAD " + mark + "@@"
+	run := "@@SHARE-RUN " + mark + "@@"
+	exit := "@@SHARE-EXIT " + mark + " "
 	var st ShareState
-	i := strings.LastIndex(log, "@@SHARE "+mark+"@@")
-	if i < 0 {
-		return st
-	}
-	log = log[i:]
-	if m := errLine.FindStringSubmatch(log); m != nil {
-		st.Err = strings.TrimSpace(m[1])
-		return st
-	}
-	j := strings.Index(log, "@@SHARE-RUN "+mark+"@@")
-	if j < 0 {
-		return st
-	}
-	st.Running = true
-	// api.trycloudflare.com is where cloudflared asks for the tunnel, and
-	// shows in its errors.
-	for _, m := range quickURL.FindAllStringSubmatch(log[j:], -1) {
-		if m[1] != "api" {
-			st.URL = m[0]
-			break
+	for line := range strings.Lines(log) {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == start:
+			st = ShareState{Started: true}
+		case strings.HasPrefix(line, "@@SHARE "):
+			st = ShareState{}
+		case !st.Started:
+		case line == download:
+			st.Preparing = true
+		case strings.HasPrefix(line, "ERROR: "):
+			st.Err = strings.TrimSpace(strings.TrimPrefix(line, "ERROR: "))
+		case line == run:
+			st.Running = true
+		case !st.Running:
+		case strings.HasPrefix(line, exit) && strings.HasSuffix(line, "@@"):
+			st.Exit = strings.TrimSuffix(strings.TrimPrefix(line, exit), "@@")
+		case strings.Contains(line, " INF Requesting new quick Tunnel "):
+			st.Requested = true
+		case strings.Contains(line, " INF Registered tunnel connection "):
+			st.Connected = true
+		case strings.Contains(line, " ERR ") || strings.Contains(line, " FTL "):
+			st.Requested = st.Requested || strings.Contains(line, "https://api.trycloudflare.com/")
+			st.Detail = line
+		case st.URL == "":
+			if m := quickAddress.FindStringSubmatch(line); m != nil && ValidShareURL(m[1]) {
+				st.URL, st.Detail = m[1], ""
+			}
 		}
 	}
 	return st
 }
 
-// OpenShare makes port reachable from the internet through a Cloudflare
-// quick tunnel, and returns its https://….trycloudflare.com address.
+// OpenShare launches cloudflared on the runtime. An assigned URL may be
+// returned alongside a connection error. The caller owns remote cleanup.
 func OpenShare(ctx context.Context, sh colab.Transport, port int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	b := make([]byte, 8)
 	rand.Read(b)
 	mark := hex.EncodeToString(b)
 	id := ShareID(port)
-	if err := RunPlugin(ctx, sh, id, ShareScript(port, mark)); err != nil {
-		return "", err
-	}
-	url, err := waitShare(ctx, func(ctx context.Context) (string, error) { return Logs(ctx, sh, id, 200) }, mark)
+	// A cancel from the UI must not race the detached launch with a stop.
+	// Let the bounded launch finish first, then the caller can close it.
+	launch, cancel := context.WithTimeout(context.WithoutCancel(ctx), shareCommandTimeout)
+	err := RunPlugin(launch, sh, id, ShareScript(port, mark))
+	cancel()
 	if err != nil {
-		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		StopPlugin(sctx, sh, id)
-		cancel()
-		return "", err
+		return "", errors.New(i18n.F("share.launch_failed", err))
 	}
-	return url, nil
+	return waitShare(ctx, func(ctx context.Context) (string, error) {
+		out, code, err := sh.Run(ctx, fmt.Sprintf("python3 %s logs %s 200", Path, id))
+		if err == nil && code != 0 {
+			err = shareDetail(i18n.F("share.log_status", code), out)
+		}
+		return out, err
+	}, mark)
 }
 
-// waitShare reads the log until it has the address: cloudflared has
-// shareDownload to start, then shareTimeout to print it.
+func sharePhase(st ShareState) (key string, timeout time.Duration) {
+	switch {
+	case st.URL != "":
+		return "share.edge_unconfirmed", shareConnect
+	case st.Requested:
+		return "share.api_unconfirmed", shareTimeout
+	case st.Running:
+		return "share.api_not_seen", shareTimeout
+	case st.Preparing:
+		return "share.download_unconfirmed", shareDownload
+	default:
+		return "share.process_unconfirmed", shareStart
+	}
+}
+
 func waitShare(ctx context.Context, logs func(context.Context) (string, error), mark string) (string, error) {
-	deadline := time.Now().Add(shareDownload)
-	running := false
-	for {
-		out, err := logs(ctx)
-		if err != nil && ctx.Err() != nil {
-			return "", ctx.Err()
+	key, timeout := sharePhase(ShareState{})
+	deadline := time.Now().Add(timeout)
+	var st ShareState
+	var logErr error
+	for time.Now().Before(deadline) {
+		read, cancel := context.WithTimeout(ctx, min(time.Until(deadline), 8*time.Second))
+		out, err := logs(read)
+		cancel()
+		logErr = err
+		if ctx.Err() != nil {
+			return st.URL, ctx.Err()
 		}
-		st := ParseShare(out, mark)
-		if st.Err != "" {
-			return "", errors.New("public link: " + st.Err)
-		}
-		if st.URL != "" {
-			return st.URL, nil
-		}
-		if st.Running && !running {
-			running = true
-			deadline = time.Now().Add(shareTimeout)
-		}
-		if time.Now().After(deadline) {
-			if running {
-				return "", fmt.Errorf("public link: cloudflared printed no address in %s", shareTimeout)
+		if err == nil {
+			if next := ParseShare(out, mark); next.Started {
+				st = next
 			}
-			return "", fmt.Errorf("public link: cloudflared didn't start in %s", shareDownload)
+			if next, timeout := sharePhase(st); next != key {
+				key, deadline = next, time.Now().Add(timeout)
+			}
+		}
+		message := i18n.T(key)
+		switch {
+		case st.Err != "":
+			return st.URL, shareDetail(message, st.Err)
+		case st.Exit != "":
+			message += " " + i18n.F("share.process_exit", st.Exit)
+			return st.URL, shareDetail(message, st.Detail)
+		case st.Connected && st.URL != "":
+			return st.URL, nil
 		}
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(sharePoll):
+			return st.URL, ctx.Err()
+		case <-time.After(min(time.Until(deadline), sharePoll)):
 		}
 	}
+	if ctx.Err() != nil {
+		return st.URL, ctx.Err()
+	}
+	message := i18n.T(key)
+	if logErr != nil {
+		message += " " + i18n.F("share.logs_unavailable", logErr)
+	}
+	return st.URL, shareDetail(message, st.Detail)
+}
+
+func shareDetail(message, detail string) error {
+	if detail != "" {
+		// Keep only a bounded line of diagnostic output for the toast and log.
+		detail = strings.Join(strings.Fields(detail), " ")
+		if chars := []rune(detail); len(chars) > 320 {
+			detail = string(chars[:320]) + "…"
+		}
+		message += " " + detail
+	}
+	return errors.New(message)
+}
+
+// ProbeShareOrigin observes the runtime loopback service without sending
+// credentials or following redirects. It is only a diagnostic for a failed
+// public check. Any HTTP status shows that an HTTP server answered.
+func ProbeShareOrigin(ctx context.Context, sh colab.Transport, port int, path string) (int, error) {
+	if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#") {
+		return 0, errors.New(i18n.T("share.invalid_probe_path"))
+	}
+	target := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
+	cmd := "curl -q --noproxy '*' --globoff --silent --max-time 5 --output /dev/null --write-out '%{http_code}' -- " + shellQuote(target)
+	out, code, err := sh.Run(ctx, cmd)
+	if err != nil {
+		return 0, err
+	}
+	if status, err := strconv.Atoi(lastLine(out)); err == nil && status >= 100 && status <= 599 {
+		return status, nil
+	}
+	return 0, errors.New(i18n.F("share.origin_curl", code))
 }
 
 // StopShare closes the public link to port.
 func StopShare(ctx context.Context, sh colab.Transport, port int) error {
-	return StopPlugin(ctx, sh, ShareID(port))
+	out, code, err := sh.Run(ctx, fmt.Sprintf("python3 %s stop %s", Path, ShareID(port)))
+	if err != nil {
+		return err
+	}
+	if code != 0 || strings.Contains(out, "left running") {
+		return shareDetail(i18n.F("share.stop_status", code), out)
+	}
+	return nil
 }

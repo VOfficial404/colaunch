@@ -151,7 +151,7 @@ func (m *Manager) connect(ctx context.Context, s *Session, a *Account, id string
 	}
 	defer unlock()
 	s.mu.Lock()
-	sh, mux := s.shell, s.mux
+	sh, mux, previous := s.shell, s.mux, s.conn
 	s.mu.Unlock()
 	if mux != nil {
 		if mux.Streams() > 0 {
@@ -174,7 +174,7 @@ func (m *Manager) connect(ctx context.Context, s *Session, a *Account, id string
 		sh.Close()
 		return nil, nil, err
 	}
-	if err := s.storeTransport(ctx, sh, conn, gen); err != nil {
+	if err := s.storeTransport(ctx, sh, conn, previous, gen); err != nil {
 		return nil, nil, err
 	}
 	m.observeSSHForwards(s, sh, gen)
@@ -222,7 +222,7 @@ func proxyUnauthorized(err error) bool {
 	return errors.Is(err, colab.ErrUnauthorized) || (errors.As(err, &api) && api.Status == http.StatusUnauthorized)
 }
 
-func (s *Session) storeTransport(ctx context.Context, sh colab.Transport, conn *colab.Connection, gen int) error {
+func (s *Session) storeTransport(ctx context.Context, sh colab.Transport, conn, previous *colab.Connection, gen int) error {
 	s.mu.Lock()
 	if s.gen != gen || ctx.Err() != nil {
 		s.mu.Unlock()
@@ -233,7 +233,10 @@ func (s *Session) storeTransport(ctx context.Context, sh colab.Transport, conn *
 		return errReplaced
 	}
 	old := s.shell
-	s.shell, s.conn, s.initialized = sh, conn, true
+	s.shell, s.initialized = sh, true
+	if s.conn == previous {
+		s.conn = conn
+	}
 	s.mu.Unlock()
 	if old != nil && old != sh {
 		old.Close()
@@ -262,7 +265,7 @@ func (m *Manager) shellOfGeneration(ctx context.Context, s *Session, a *Account,
 		s.mu.Unlock()
 		return nil, errReplaced
 	}
-	sh, mux, id, initialized := s.shell, s.mux, s.rid, s.initialized
+	sh, mux, id, initialized, previous := s.shell, s.mux, s.rid, s.initialized, s.conn
 	s.mu.Unlock()
 	if colab.Alive(sh) {
 		return sh, nil
@@ -274,6 +277,17 @@ func (m *Manager) shellOfGeneration(ctx context.Context, s *Session, a *Account,
 	if err != nil {
 		return nil, err
 	}
+	s.mu.Lock()
+	if s.gen != gen || s.rid != id || ctx.Err() != nil {
+		s.mu.Unlock()
+		return nil, errReplaced
+	}
+	// A restored runtime's loopback forwards can use these credentials
+	// even if its control channel fails to open.
+	if s.conn == previous {
+		s.conn, previous = conn, conn
+	}
+	s.mu.Unlock()
 	if mux != nil {
 		// An active legacy mux owns the one shared terminal. Leave it in
 		// place while it carries traffic or has open connections.
@@ -292,7 +306,7 @@ func (m *Manager) shellOfGeneration(ctx context.Context, s *Session, a *Account,
 			return nil, err
 		}
 	}
-	if err := s.storeTransport(ctx, sh, conn, gen); err != nil {
+	if err := s.storeTransport(ctx, sh, conn, previous, gen); err != nil {
 		return nil, err
 	}
 	m.observeSSHForwards(s, sh, gen)
@@ -438,13 +452,9 @@ func (m *Manager) dialForward(ctx context.Context, s *Session, a *Account, gen, 
 	return mux.DialPort(ctx, port)
 }
 
-// sshTraffic keeps the idle watchdog informed now that SSH forwarding and
-// the HTTPS port proxy bypass the agent mux. Only traffic counts, at most
-// once per 10 seconds. The touch uses an open SSH connection and never
-// opens one: HTTPS forwarding must not depend on SSH. Without a usable
-// command channel (no SSH, the terminal fallback, or a dropped connection)
-// the touch is skipped, and the idle limit relies on GPU use and the
-// plugin's busy file instead.
+// sshTraffic keeps the idle watchdog informed for legacy SSH forwarding.
+// It touches the activity file on the existing connection at most once per
+// 10 seconds.
 func (m *Manager) sshTraffic(s *Session) {
 	s.mu.Lock()
 	sh, ok := s.shell.(*colab.SSH)

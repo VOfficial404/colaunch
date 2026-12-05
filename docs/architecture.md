@@ -71,48 +71,28 @@ SSH channel. The terminal fallback is unchanged.
 
 ### HTTP ports
 
-ComfyUI, web and OpenAI-compatible ports go through Colab's runtime proxy
-over HTTPS first, without SSH or `/colab/tty`. The first DNS label of the
-proxy's host starts with a port, as in `https://8080-m-s-foo.bar.prod.colab.dev`
-in the [VS Code extension's tests](https://github.com/googlecolab/colab-vscode/blob/main/src/colab/client/v1/index.unit.test.ts).
-`colab.PortURL` replaces that prefix with the forwarded port. It accepts
-only HTTPS hosts whose first label matches `^\d{1,5}-` and does not guess
-other forms. A user report from v0.1.17 showed why: ComfyUI was serving,
-but every new SSH channel stalled, including the relay's exec channel.
+ComfyUI, web and OpenAI-compatible ports share a dedicated Jupyter kernel per
+runtime. Colaunch uses the original authenticated runtime HTTPS address to
+create a kernel and opens its `/channels` WebSocket. Google’s CLI uses this
+endpoint family for Python execution. Colaunch creates a separate kernel for
+forwarding and does not attach to an existing notebook kernel. The runtime
+connector only dials loopback ports declared by the plugin.
+[Google Colab CLI runtime client](https://github.com/googlecolab/google-colab-cli/blob/5448102/src/colab_cli/runtime.py)
 
-The local listener is unchanged. Each accepted connection is served by
-`httputil.ReverseProxy` in the app. Requests get the proxy token and the
-client agent, `Host` becomes the upstream host, and the client's `X-Colab-*`
-headers, cookies and `X-Forwarded-*` are removed. `Authorization` passes,
-because OpenAI clients send their API key there. A same-origin `Origin` is
-dropped so ComfyUI does not compare it with the proxy's host. WebSocket
-upgrades pass through, and responses stream without buffering. Responses
-lose `Set-Cookie` and `X-Colab-*`. A redirect to the upstream host points
-back at the local listener. Redirects are not followed. The transport
-reuses the TLS and proxy settings of the app's HTTP client over HTTP/1.1.
-It has no overall timeout and waits 60 seconds for response headers, or 10
-minutes for OpenAI-compatible ports. Completions without streaming send
-their headers only at the end.
+Colaunch passes raw TCP data through Jupyter Comm messages, with per-stream
+flow control and bounded buffers. This carries HTTP, WebSockets and streaming
+responses. ComfyUI becomes available after a request to `/system_stats`
+through the local listener returns a valid response. The app retains the
+listener and checks it again when the relay disconnects. It refreshes the
+same runtime's credentials once on authentication failure. Stopping or
+closing the app cancels the relay and attempts to delete its dedicated kernel.
+Actual forwarded traffic updates the watchdog activity file on the runtime.
+TCP-only ports and user-configured TCP forwards use the transport above.
 
-A 401 or 403 fetches new credentials for the same runtime, stores them for
-the session and sends the request once more. Only requests without a body
-are sent again. Credentials that expire within a minute are refreshed first.
-
-Not verified on a live runtime: whether the proxy token is accepted for
-ports other than 8080. So each HTTP port is checked through its local
-listener when it opens. ComfyUI uses its `/system_stats` check. Web and API
-ports get a `GET` of their path, which passes below status 400. A failure
-falls back to the SSH or terminal forward above. Failures include DNS, TLS,
-timeouts, 401, 403, 404, 5xx, or an address without a port prefix. The log
-gives the route and the reason. The session keeps the result per port
-until the runtime or generation changes. **Retry** probes HTTPS again.
-TCP ports, including the ones a user adds, keep the SSH path. Public links,
-custom domains and Create use the same 127.0.0.1 address.
-
-Traffic through the HTTPS proxy touches the watchdog's activity file over
-an SSH connection that is already open, at most every 10 seconds. It never
-opens one. Without one, the idle limit counts GPU use and the plugin's busy
-file instead.
+The earlier port-subdomain approach returned HTTP 404 on a live ComfyUI
+runtime. The Jupyter relay is covered by local Jupyter Server and ipykernel
+integration tests. Colab's kernel route, permissions and bandwidth limits for
+this use still need live verification.
 
 ### Other transport details
 
@@ -170,7 +150,10 @@ GitHub's API, and runs `cloudflared tunnel --no-autoupdate --url
 http://127.0.0.1:<port>`. The app reads the
 `https://….trycloudflare.com` address from the log. Links live only in
 memory: stopping the session closes them, and reconnecting after a restart
-closes any left running.
+closes any left running. After Colab obtains an address, the app checks it
+through HTTPS independently of local port forwarding. For ComfyUI it checks
+`/system_stats`. If the check fails, the app shows the failure and lets the
+user check the same address again or close the link.
 
 ## State
 

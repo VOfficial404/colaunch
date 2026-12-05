@@ -1,6 +1,10 @@
 package app
 
 import (
+	"fmt"
+	"sort"
+	"strings"
+
 	"github.com/egoist/mygo/ui"
 
 	"colaunch/internal/core"
@@ -108,53 +112,135 @@ func (a *App) riskyDialog(c *ui.Context) {
 	}
 }
 
-// publicLink shows, under a forwarded port, its public link, or the button
-// that makes one when the settings allow.
-func (a *App) publicLink(c *ui.Context, s *core.Session, f *core.ForwardState) {
+// unforwardedPorts are the ports a public link can still be made to, or
+// closed on, though no local forward shows them: those the task serves
+// with its forward gone or not open, and live links whose forward was
+// removed. A public link doesn't depend on the local forward.
+func unforwardedPorts(s *core.Session) []plugins.Port {
+	seen := map[int]bool{}
+	for _, f := range s.Forwards {
+		seen[f.Port.Remote] = true
+	}
+	var ports []plugins.Port
+	if s.Result != nil {
+		for _, p := range s.Result.Ports {
+			if !seen[p.Remote] && core.Shareable(p.Kind) {
+				seen[p.Remote] = true
+				ports = append(ports, p)
+			}
+		}
+	}
+	var orphans []int
+	for remote, l := range s.Public {
+		if !seen[remote] && l.Live() {
+			orphans = append(orphans, remote)
+		}
+	}
+	sort.Ints(orphans)
+	for _, remote := range orphans {
+		ports = append(ports, plugins.Port{Remote: remote, Kind: plugins.PortWeb})
+	}
+	return ports
+}
+
+// unforwardedLinks shows the public links of ports without a local
+// forward, each under the port's name.
+func (a *App) unforwardedLinks(c *ui.Context, s *core.Session, ports []plugins.Port) {
 	t := c.Theme()
-	if !core.Shareable(f.Port.Kind) {
+	for _, p := range ports {
+		if s.PublicLink(p.Remote) == nil && !a.m.Settings.Risky.PublicLinks {
+			continue
+		}
+		ui.Column(c.Key(fmt.Sprintf("unforwarded-%d", p.Remote))).Gap(6).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+				ui.Text(c, strings.TrimSpace(fmt.Sprintf("%s :%d", p.Name, p.Remote))).Bold().FontSize(13).Shrink(1)
+				ui.Text(c, i18n.T("share.ui_no_forward")).FontSize(12).TextColor(t.Warning)
+			})
+			a.publicLink(c, s, p)
+		})
+	}
+}
+
+// publicLink shows, under a port of the runtime, its public link, or the
+// button that makes one when the settings allow. An assigned address
+// shows as public only once its check passed; until then it shows as
+// unverified, with the reason and a way to check the same address again.
+func (a *App) publicLink(c *ui.Context, s *core.Session, port plugins.Port) {
+	t := c.Theme()
+	if !core.Shareable(port.Kind) {
 		return
 	}
-	l := s.PublicLink(f.Port.Remote)
-	if l == nil && !a.m.Settings.Risky.PublicLinks {
+	l := s.PublicLink(port.Remote)
+	on := a.m.Settings.Risky.PublicLinks
+	if l == nil && !on {
 		return
 	}
+	stop := func() { a.m.StopPublicLink(s, port.Remote) }
 	ui.Column(c.Key("share")).Gap(6).Children(func() {
 		switch {
+		case l != nil && l.Stopping:
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Spinner(c)
+				ui.Text(c, i18n.T("share.ui_stopping")).FontSize(13).Grow(1).Shrink(1)
+			})
 		case l != nil && l.URL != "":
 			ui.Column(c).Gap(6).Padding(8, 10).Radius(8).Border(1, t.Danger).Children(func() {
-				riskyWarning(c, i18n.T("share.public"))
-				a.copyable(c, i18n.T("share.link"), l.URL)
+				switch {
+				case l.Verified:
+					riskyWarning(c, i18n.T("share.public"))
+					a.copyable(c, i18n.T("share.link"), l.URL)
+					ui.Text(c, i18n.T("share.ui_verified")).FontSize(12).TextColor(t.Success)
+				case l.Checking:
+					riskyWarning(c, i18n.T("share.ui_exposed"))
+					a.copyable(c, i18n.T("share.ui_assigned"), l.URL)
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Spinner(c)
+						ui.Text(c, i18n.T("share.ui_checking")).FontSize(12).TextColor(t.TextMuted).Grow(1).Shrink(1)
+					})
+				default:
+					riskyWarning(c, i18n.T("share.ui_exposed"))
+					a.copyable(c, i18n.T("share.ui_assigned"), l.URL)
+					ui.Text(c, i18n.T("share.ui_unverified")).FontSize(12).Bold().TextColor(t.Warning)
+				}
+				if l.Err != "" && !l.Checking {
+					ui.Text(c, l.Err).FontSize(12).TextColor(t.Warning).Selectable()
+				}
 				ui.Row(c).Gap(8).Wrap().Children(func() {
-					if labeledButton(c, iconExternal, i18n.T("open"), false).Clicked() {
+					if l.Verified && labeledButton(c, iconExternal, i18n.T("open"), false).Clicked() {
 						openURL(l.URL)
 					}
+					if !l.Checking && on && s.Phase == core.PhaseRunning && labeledButton(c, iconRefresh, i18n.T("share.ui_recheck"), false).Clicked() {
+						a.m.CheckPublicLink(s, port.Remote)
+					}
 					if labeledButton(c, iconStop, i18n.T("share.stop"), false).TextColor(t.Danger).Clicked() {
-						a.m.StopPublicLink(s, f.Port.Remote)
+						stop()
 					}
 				})
 			})
 		case l != nil && l.Starting:
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Spinner(c)
-				ui.Text(c, i18n.T("share.starting")).FontSize(13).Grow(1)
+				ui.Text(c, i18n.T("share.starting")).FontSize(13).Grow(1).Shrink(1)
 				if ui.Button(c, i18n.T("cancel")).Clicked() {
-					a.m.StopPublicLink(s, f.Port.Remote)
+					stop()
 				}
 			})
+			if l.Err != "" {
+				ui.Text(c, l.Err).FontSize(12).TextColor(t.Danger).Selectable()
+			}
 		default:
 			if l != nil && l.Err != "" {
-				ui.Text(c, l.Err).FontSize(12).TextColor(t.Danger)
+				ui.Text(c, l.Err).FontSize(12).TextColor(t.Danger).Selectable()
 			}
-			if !a.m.Settings.Risky.PublicLinks {
+			if !on {
 				return
 			}
-			noKey := f.Port.Kind == plugins.PortOpenAI && (s.Result == nil || s.Result.APIKey == "")
+			noKey := port.Kind == plugins.PortOpenAI && (s.Result == nil || s.Result.APIKey == "")
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 				b := labeledButton(c, iconGlobe, i18n.T("share.make"), false).TextColor(t.Danger).Disabled(noKey)
 				if b.Clicked() {
 					r := &a.runtimes
-					r.shareSession, r.sharePort, r.shareName, r.shareConfirm = s.ID, f.Port.Remote, f.Port.Name, true
+					r.shareSession, r.sharePort, r.shareName, r.shareConfirm = s.ID, port.Remote, port.Name, true
 				}
 				if noKey {
 					ui.Text(c, i18n.T("share.needs_key")).FontSize(12).TextColor(t.Warning).Shrink(1)

@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"colaunch/internal/colab"
+	"colaunch/internal/core"
 	"colaunch/internal/i18n"
 	"colaunch/internal/plugins"
 )
@@ -186,5 +187,102 @@ func TestFastGrabInterval(t *testing.T) {
 	tt.Frame()
 	if a.deploy.form.RetrySeconds != 3 || !tt.HasText(i18n.T("grab.too_fast")) {
 		t.Errorf("with fast grabbing: %v s", a.deploy.form.RetrySeconds)
+	}
+}
+
+func countText(tt *ui.Tester, s string) int {
+	n := 0
+	for _, x := range tt.Texts() {
+		if x == s {
+			n++
+		}
+	}
+	return n
+}
+
+// An assigned address that failed its check shows as unverified, with the
+// reason, and checks the same address again or closes; only a verified
+// one offers to open it.
+func TestPublicLinkUnverified(t *testing.T) {
+	i18n.SetLang("en")
+	a := newTestApp(t)
+	a.m.Post = func(func()) {}
+	a.page = pageRuntimes
+	s := a.m.Session("a1")
+	s.Domains = nil
+	// Not a trycloudflare.com origin, so checking it never leaves the test.
+	const addr = "https://unverified.example.com"
+	l := &core.PublicLink{Remote: plugins.LlamaPort, URL: addr, Err: "The public URL returned HTTP 502."}
+	s.Public = map[int]*core.PublicLink{plugins.LlamaPort: l}
+	tt := ui.NewTester(a.view, 1120, 3000)
+	tt.Frame()
+	for _, want := range []string{i18n.T("share.ui_unverified"), l.Err, addr, i18n.T("share.ui_assigned")} {
+		if !tt.HasText(want) {
+			t.Errorf("no %q in %q", want, tt.Texts())
+		}
+	}
+	if tt.HasText(i18n.T("share.public")) || tt.HasText(i18n.T("share.ui_verified")) {
+		t.Error("an unverified address shows as public")
+	}
+	unverifiedOpen := countText(tt, i18n.T("open"))
+
+	click(t, tt, i18n.T("share.ui_recheck"))
+	if s.PublicLink(plugins.LlamaPort) != l || l.URL != addr || !l.Checking || l.Verified {
+		t.Fatalf("checking again: %+v", l)
+	}
+	if !tt.HasText(i18n.T("share.ui_checking")) || tt.HasText(i18n.T("share.ui_recheck")) {
+		t.Errorf("while checking, texts %q", tt.Texts())
+	}
+
+	l.Checking, l.Verified, l.Err = false, true, ""
+	tt.Frame()
+	if !tt.HasText(i18n.T("share.ui_verified")) || countText(tt, i18n.T("open")) <= unverifiedOpen {
+		t.Errorf("verified, texts %q", tt.Texts())
+	}
+
+	l.Verified = false
+	tt.Frame()
+	click(t, tt, i18n.T("share.stop"))
+	if s.HasPublicLink() {
+		t.Errorf("closed, yet %+v", s.Public)
+	}
+}
+
+// A public link doesn't need the local forward: with it broken, or gone,
+// the port can still go public, after asking, from Runtimes and Ports.
+func TestPublicLinkWithoutForward(t *testing.T) {
+	i18n.SetLang("en")
+	for _, page := range []string{pageRuntimes, pagePorts} {
+		for _, broken := range []bool{true, false} {
+			a := newTestApp(t)
+			a.m.Post = func(func()) {}
+			a.page = page
+			s := a.m.Session("a1")
+			s.Public, s.Domains = nil, nil
+			port := s.Forwards[0].Port
+			if broken {
+				s.Forwards[0].Err = "listen tcp 127.0.0.1:8080: bind: address already in use"
+			} else {
+				s.Forwards = nil
+				s.Result.Ports = []plugins.Port{port}
+			}
+			tt := ui.NewTester(a.view, 1120, 3000)
+			tt.Frame()
+			if !broken && !tt.HasText(i18n.T("share.ui_no_forward")) {
+				t.Errorf("%s: no word on the missing forward: %q", page, tt.Texts())
+			}
+			click(t, tt, i18n.T("share.make"))
+			if !a.runtimes.shareConfirm || s.HasPublicLink() {
+				t.Fatalf("%s broken %v: asking %v, public %v", page, broken, a.runtimes.shareConfirm, s.HasPublicLink())
+			}
+			click(t, tt, i18n.T("share.confirm"))
+			if !s.PublicLink(port.Remote).Live() {
+				t.Fatalf("%s broken %v: confirmed, yet no link", page, broken)
+			}
+			click(t, tt, i18n.T("cancel"))
+			if s.HasPublicLink() {
+				t.Errorf("%s broken %v: cancelling left the link", page, broken)
+			}
+		}
 	}
 }

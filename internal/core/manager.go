@@ -59,10 +59,11 @@ type Manager struct {
 	// PluginErrors are why plugins in the plugins folder didn't load.
 	PluginErrors []error
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	http   *http.Client
-	work   workState
+	ctx        context.Context
+	cancel     context.CancelFunc
+	http       *http.Client
+	openKernel kernelRelayOpener // nil uses the Colab relay
+	work       workState
 	// notifier sends notices to the channels.
 	notifier *notify.Dispatcher
 }

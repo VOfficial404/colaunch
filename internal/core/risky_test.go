@@ -109,14 +109,8 @@ func TestFreeWebUIRefused(t *testing.T) {
 // deployed without an API key.
 func TestPublicLinkRefused(t *testing.T) {
 	m := managerWith(t, &colab.Quota{Tier: "PRO", Balance: 50})
-	opened := 0
-	old := openShare
-	openShare = func(context.Context, colab.Transport, int) (string, error) {
-		opened++
-		return "https://x.trycloudflare.com", nil
-	}
-	t.Cleanup(func() { openShare = old })
-	s := &Session{Phase: PhaseRunning}
+	await := forwardPosts(t, m)
+	s := &Session{Phase: PhaseRunning, shell: &shareTestTransport{}}
 	s.Account, s.Plugin = "a@example.com", "llama"
 	s.Result = &plugins.Result{Model: "m"}
 	s.Forwards = []*ForwardState{{Port: plugins.Port{Name: "llama-server", Remote: plugins.LlamaPort, Kind: plugins.PortOpenAI}}}
@@ -128,8 +122,8 @@ func TestPublicLinkRefused(t *testing.T) {
 	if err := m.StartPublicLink(s, plugins.LlamaPort); !errors.Is(err, ErrPublicLinkNeedsKey) {
 		t.Errorf("no API key: %v", err)
 	}
-	if s.HasPublicLink() || opened != 0 {
-		t.Errorf("a refused link started: %v, %d", s.Public, opened)
+	if s.HasPublicLink() {
+		t.Errorf("a refused link started: %v", s.Public)
 	}
 	s.Forwards = append(s.Forwards, &ForwardState{Port: plugins.Port{Name: "ssh", Remote: 22, Kind: plugins.PortTCP}})
 	if err := m.StartPublicLink(s, 22); err == nil {
@@ -140,6 +134,7 @@ func TestPublicLinkRefused(t *testing.T) {
 		t.Errorf("with a key: %v", err)
 	}
 	m.StopPublicLink(s, plugins.LlamaPort)
+	await(func() bool { return s.PublicLink(plugins.LlamaPort) == nil })
 	if s.HasPublicLink() {
 		t.Error("the link stayed after closing it")
 	}

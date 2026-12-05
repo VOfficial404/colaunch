@@ -186,11 +186,11 @@ func TestComfyForwardRefusalAndReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.storeTransport(ctx, first, conn, 0); err != nil {
+	if err := s.storeTransport(ctx, first, conn, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	m.observeSSHForwards(s, first, 0)
-	m.forwardAll(s, a, 0, []plugins.Port{p}, nil)
+	m.forwardPorts(s, a, 0, []plugins.Port{p}, nil, true)
 	wait(func() bool { return len(s.Forwards) == 1 })
 	f := s.Forwards[0]
 	addr := f.ListeningAddress()
@@ -338,10 +338,10 @@ func TestComfyForwardRelaysWhenDirectTCPStalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.storeTransport(ctx, first, conn, 0); err != nil {
+	if err := s.storeTransport(ctx, first, conn, nil, 0); err != nil {
 		t.Fatal(err)
 	}
-	m.forwardAll(s, a, 0, []plugins.Port{p}, nil)
+	m.forwardPorts(s, a, 0, []plugins.Port{p}, nil, true)
 	wait(func() bool { return len(s.Forwards) == 1 })
 	f := s.Forwards[0]
 	wait(func() bool { return !f.Checking })

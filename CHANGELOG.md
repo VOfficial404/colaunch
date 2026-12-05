@@ -2,6 +2,11 @@
 
 The release workflow takes a version's notes from its section here.
 
+## [0.1.19]
+
+- Forward ComfyUI, web and OpenAI-compatible ports through a dedicated Jupyter kernel at the original Colab runtime address. Verify ComfyUI through the local port before making it available.
+- Check Cloudflare quick links independently of local port forwarding. Show startup and reachability errors, and recheck the same address from Runtimes or Ports.
+
 ## [0.1.18]
 
 - Forward ComfyUI, web and OpenAI-compatible ports through Colab's HTTPS runtime proxy instead of SSH channels. WebSockets, streamed responses and API keys pass through. If the proxy fails a port's first check, Colaunch uses SSH forwarding for that port and logs why. This fixes ComfyUI starting but its local address timing out when Colab's SSH channels stall.

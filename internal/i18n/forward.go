@@ -12,13 +12,10 @@ func init() {
 	dict["forward.check_failed"] = [3]string{"ComfyUI forward at %s failed its HTTP check. %s", "%s 的 ComfyUI 转发未通过 HTTP 检查。%s", "%s 的 ComfyUI 轉送未通過 HTTP 檢查。%s"}
 	dict["forward.check_ready"] = [3]string{"ComfyUI answered /system_stats through %s.", "已通过 %s 收到 ComfyUI 的 /system_stats 响应。", "已透過 %s 收到 ComfyUI 的 /system_stats 回應。"}
 	dict["forward.relay"] = [3]string{"SSH port forwarding to runtime port %d did not open (%s). Forwarding through the SSH command channel for this runtime.", "到运行时端口 %d 的 SSH 端口转发未能打开（%s）。本运行时已改用 SSH 命令通道转发。", "到執行階段連接埠 %d 的 SSH 連接埠轉送未能開啟（%s）。此執行階段已改用 SSH 命令通道轉送。"}
-	dict["forward.https"] = [3]string{"Forwarding runtime port %d through Colab's HTTPS proxy.", "运行时端口 %d 通过 Colab HTTPS 代理转发。", "執行階段連接埠 %d 透過 Colab HTTPS 代理轉送。"}
-	dict["forward.https_fallback"] = [3]string{"Colab's HTTPS proxy is unavailable for runtime port %d (%s). Forwarding over SSH instead.", "运行时端口 %d 的 Colab HTTPS 代理不可用（%s），改用 SSH 转发。", "執行階段連接埠 %d 的 Colab HTTPS 代理無法使用（%s），改用 SSH 轉送。"}
-	dict["forward.https_error"] = [3]string{"Colab's HTTPS proxy could not reach runtime port %d: %s", "Colab HTTPS 代理无法连接运行时端口 %d：%s", "Colab HTTPS 代理無法連線執行階段連接埠 %d：%s"}
-	dict["forward.https_no_port"] = [3]string{"the runtime address has no port prefix", "运行时地址没有端口前缀", "執行階段位址沒有連接埠前綴"}
-	dict["forward.https_dns"] = [3]string{"DNS lookup failed", "DNS 解析失败", "DNS 解析失敗"}
-	dict["forward.https_timeout"] = [3]string{"timed out", "超时", "逾時"}
-	dict["forward.https_tls"] = [3]string{"TLS handshake failed", "TLS 握手失败", "TLS 交握失敗"}
+	dict["forward.kernel"] = [3]string{"Forwarding local HTTP ports through the Colab kernel relay.", "本机 HTTP 端口通过 Colab 内核中继转发。", "本機 HTTP 連接埠透過 Colab 核心中繼轉送。"}
+	dict["forward.kernel_disconnected"] = [3]string{"The Colab kernel relay disconnected.", "Colab 内核中继已断开。", "Colab 核心中繼已中斷。"}
+	dict["forward.http_check_failed"] = [3]string{"The forward at %s failed its HTTP check. %s", "%s 的转发未通过 HTTP 检查。%s", "%s 的轉送未通過 HTTP 檢查。%s"}
+	dict["forward.no_runtime"] = [3]string{"Runtime connection credentials are unavailable.", "运行时连接凭据不可用。", "執行階段連線憑證無法使用。"}
 	dict["transport.forward_stalled"] = [3]string{"The SSH server did not answer the direct-tcpip request", "SSH 服务未响应 direct-tcpip 请求", "SSH 伺服器未回應 direct-tcpip 請求"}
 	dict["transport.relay_failed"] = [3]string{"The relay to runtime port %d exited with status %d: %s", "到运行时端口 %d 的命令通道转发以状态 %d 退出：%s", "到執行階段連接埠 %d 的命令通道轉送以狀態 %d 結束：%s"}
 }

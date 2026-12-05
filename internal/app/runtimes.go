@@ -411,13 +411,17 @@ func (a *App) progress(c *ui.Context, s *core.Session) {
 
 func (a *App) endpoints(c *ui.Context, s *core.Session) {
 	t := c.Theme()
-	if len(s.Forwards) == 0 {
+	unforwarded := unforwardedPorts(s)
+	if len(s.Forwards) == 0 && len(unforwarded) == 0 {
 		return
 	}
 	ui.Column(c).Gap(6).Padding(12).Radius(8).Background(t.Background).Children(func() {
 		for _, f := range s.Forwards {
 			if f.Err != "" {
-				ui.Text(c, fmt.Sprintf("%s :%d — %s", f.Port.Name, f.Port.Remote, f.Err)).TextColor(t.Danger).FontSize(13)
+				ui.Column(c.Key(f)).Gap(6).Children(func() {
+					ui.Text(c, fmt.Sprintf("%s :%d — %s", f.Port.Name, f.Port.Remote, f.Err)).TextColor(t.Danger).FontSize(13)
+					a.publicLink(c, s, f.Port)
+				})
 				continue
 			}
 			switch f.Port.Kind {
@@ -434,7 +438,7 @@ func (a *App) endpoints(c *ui.Context, s *core.Session) {
 						openURL(f.URL())
 					}
 				})
-				ui.Column(c.Key(f)).Gap(6).Children(func() { a.publicLink(c, s, f); a.domainLink(c, s, f) })
+				ui.Column(c.Key(f)).Gap(6).Children(func() { a.publicLink(c, s, f.Port); a.domainLink(c, s, f) })
 			case plugins.PortWeb, plugins.PortComfy:
 				ui.Column(c.Key(f)).Gap(6).Children(func() {
 					if address := f.URL(); address != "" {
@@ -448,13 +452,14 @@ func (a *App) endpoints(c *ui.Context, s *core.Session) {
 					if f.Port.Kind == plugins.PortComfy {
 						a.forwardHealth(c.Key("health"), s, f)
 					}
-					a.publicLink(c, s, f)
+					a.publicLink(c, s, f.Port)
 					a.domainLink(c, s, f)
 				})
 			default:
 				a.copyable(c, f.Port.Name, f.Address())
 			}
 		}
+		a.unforwardedLinks(c, s, unforwarded)
 		if s.Result != nil {
 			var parts []string
 			for _, kv := range s.Result.Info {

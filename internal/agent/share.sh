@@ -7,8 +7,12 @@ set -uo pipefail
 echo "@@SHARE $S_MARK@@"
 die() { echo "ERROR: $*"; exit 1; }
 
-[[ "$S_PORT" =~ ^[0-9]{1,5}$ ]] || die "bad port $S_PORT"
+[[ "$S_PORT" =~ ^[0-9]{1,5}$ ]] && (( S_PORT > 0 && S_PORT <= 65535 )) || die "bad port $S_PORT"
+echo "@@SHARE-DOWNLOAD $S_MARK@@"
 cf_ensure
 
 echo "@@SHARE-RUN $S_MARK@@"
-exec "$BIN" tunnel --no-autoupdate --url "http://127.0.0.1:$S_PORT"
+"$BIN" tunnel --no-autoupdate --url "http://127.0.0.1:$S_PORT"
+status=$?
+echo "@@SHARE-EXIT $S_MARK $status@@"
+exit "$status"

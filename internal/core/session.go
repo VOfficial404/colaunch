@@ -102,13 +102,9 @@ type Session struct {
 	relay    bool
 	relayGen int
 	relayRID string
-	// httpsRoutes is, by remote port, whether HTTP ports use Colab's HTTPS
-	// port proxy or SSH, for runtime httpsRID in generation httpsGen.
-	httpsRoutes map[int]int
-	httpsGen    int
-	httpsRID    string
-	// connRefresh lets one request at a time fetch new proxy credentials.
-	connRefresh sync.Mutex
+	// kernel belongs to the current runtime and generation. The relay has
+	// its own lock and can open independently of the control transport.
+	kernel *kernelForwards
 }
 
 // muxDial is a tunnel being opened.
@@ -381,11 +377,14 @@ func (m *Manager) launch(ctx context.Context, s *Session, a *Account, p plugins.
 			if err := a.Client.DeleteRuntime(dctx, id); err != nil {
 				m.logf(s, "✗ %s", errText(err))
 			}
+			var kernel *kernelForwards
 			s.mu.Lock()
 			if s.gen == gen && s.rid == id {
-				s.rid, s.conn = "", nil
+				kernel = s.kernel
+				s.rid, s.conn, s.kernel = "", nil, nil
 			}
 			s.mu.Unlock()
+			kernel.close()
 			m.Post(func() {
 				if s.currentGeneration(gen) && s.RuntimeID == id {
 					s.RuntimeID = ""
@@ -399,8 +398,13 @@ func (m *Manager) launch(ctx context.Context, s *Session, a *Account, p plugins.
 			release()
 			return context.Canceled
 		}
+		var kernel *kernelForwards
+		if s.rid != id {
+			kernel, s.kernel = s.kernel, nil
+		}
 		s.rid, s.conn = id, rt.Connection
 		s.mu.Unlock()
+		kernel.close()
 		m.Post(func() {
 			if s.currentGeneration(gen) {
 				s.RuntimeID = id
@@ -663,13 +667,14 @@ func (m *Manager) Stop(s *Session, reason string) {
 	s.stopping = true
 	s.gen++
 	gen, id := s.gen, s.rid
-	fwds, mux, dialing := s.fwds, s.mux, s.dialing
-	s.fwds = nil
+	fwds, mux, dialing, kernel := s.fwds, s.mux, s.dialing, s.kernel
+	s.fwds, s.kernel = nil, nil
 	s.mu.Unlock()
 	s.Forwards, s.rebuildingForwards = nil, false
 	shares := s.dropPublicLinks()
 	domains := s.dropDomainLinks()
 	go func() {
+		kernel.close()
 		if dialing != nil {
 			dialing.cancel()
 		}
@@ -743,10 +748,11 @@ func (s *Session) closeGeneration(gen int) bool {
 		s.mu.Unlock()
 		return false
 	}
-	fwds, mux, sh, d := s.fwds, s.mux, s.shell, s.dialing
-	s.fwds, s.mux, s.shell, s.dialing = nil, nil, nil, nil
+	fwds, mux, sh, d, kernel := s.fwds, s.mux, s.shell, s.dialing, s.kernel
+	s.fwds, s.mux, s.shell, s.dialing, s.kernel = nil, nil, nil, nil, nil
 	s.gen++
 	s.mu.Unlock()
+	kernel.close()
 	if d != nil {
 		d.cancel()
 	}
@@ -870,18 +876,25 @@ func (m *Manager) watch(s *Session, a *Account) {
 		m.gone(s, gen)
 		return
 	}
-	if err != nil {
-		return
+	var st *agent.Status
+	if err == nil {
+		st, err = agent.GetStatus(ctx, sh)
 	}
-	st, err := agent.GetStatus(ctx, sh)
 	if err != nil {
-		return
-	}
-	m.Post(func() {
-		if !s.currentGeneration(gen) || s.Phase != PhaseRunning {
+		s.mu.Lock()
+		known := s.gen == gen && s.conn != nil
+		s.mu.Unlock()
+		if !known {
 			return
 		}
-		s.Status, s.Err = st, ""
+	}
+	m.Post(func() {
+		if !s.currentGeneration(gen) || s.Phase != PhaseRunning || m.ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			s.Status, s.Err = st, ""
+		}
 		m.restoreForwards(s, a, gen)
 	})
 }
@@ -946,6 +959,20 @@ func (m *Manager) reattach(s *Session, a *Account) {
 		})
 		return
 	}
+	s.mu.Lock()
+	if s.gen != gen || s.rid != id || s.stopping || m.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.conn = conn
+	s.mu.Unlock()
+	// A restored runtime already has its plugin. Its local forwards can open
+	// while the control connection is being restored.
+	m.Post(func() {
+		if s.currentGeneration(gen) && s.Phase == PhaseReattaching {
+			m.restoreForwards(s, a, gen)
+		}
+	})
 	sh, st, err := m.connect(ctx, s, a, id, conn, gen)
 	if err != nil {
 		m.Post(func() {

@@ -76,7 +76,7 @@ func TestTransportFallback(t *testing.T) {
 			if _, ok := sh.(*colab.Shell); !ok || err != nil {
 				t.Fatalf("404 fallback = %T, %v", sh, err)
 			}
-			if err := s.storeTransport(ctx, sh, proxyConn, 0); err != nil {
+			if err := s.storeTransport(ctx, sh, proxyConn, nil, 0); err != nil {
 				t.Fatal(err)
 			}
 			if _, _, err := m.stream(ctx, s, nil, "monitor", "ready"); err == nil || ttyDials.Load() != 1 || sshDials.Load() != 1 {
@@ -173,7 +173,7 @@ func TestSSHReconnectSharesFreshDial(t *testing.T) {
 	if refreshed.Token != "first-token" {
 		t.Fatal("initial connection did not retain the refreshed credentials")
 	}
-	if err := s.storeTransport(ctx, first, refreshed, 0); err != nil {
+	if err := s.storeTransport(ctx, first, refreshed, initial, 0); err != nil {
 		t.Fatal(err)
 	}
 
