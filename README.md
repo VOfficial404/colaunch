@@ -60,7 +60,9 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model": "Qwen3-8B", "messages": [{"role": "user", "content": "Hello!"}]}'
 ```
 
-Any OpenAI client works: set its base URL to `http://127.0.0.1:8080/v1`.
+Open **API / reverse proxy** under **Runtimes** or **Ports** to copy the actual Base URL and model name. Colaunch picks a free local port if the preferred one is busy.
+
+For access from another device, enable public links under **Settings → Risky features**, then **Enable protected API** on the model port. Confirm a public link or named tunnel separately. The gateway and tunnel run on Colab independently of local forwarding. Each port has its own gateway key. Use OpenAI-compatible clients with llama.cpp or Ollama, native workflows with ComfyUI, or declare an HTTP API path for a custom task. [Reverse proxy setup and client examples](docs/model-api.md#english)
 
 For images and videos, select **Images and videos (ComfyUI)** on **Deploy** and enter a diffusion GGUF repository, such as `abenzerps/Qwen-Image-2.1-Turbo-Quantized`. Use **Create** on the running session or **Open** beside its ComfyUI address. Colab may terminate free managed runtimes used primarily through a web UI for content generation, and it prohibits deepfakes on all managed runtimes. [Setup, workflows and GPU guidance](docs/comfyui.md)
 
@@ -81,19 +83,15 @@ The schedule and idle timeouts already installed on a Colab runtime run independ
 ## How it works
 
 ```
- your machine                                   Colab runtime
-┌──────────────────────────┐   HTTPS/WSS    ┌────────────────────────────────┐
-│ Colaunch                 │ ─────────────▶ │ Colab's proxy                  │
-│  ├ Colab API: assign,    │                │  └ /colab/tty  (a terminal)    │
-│  │   unassign, balance   │                │      ├ agent.py mux ◀──┐       │
-│  ├ 127.0.0.1:8080 ◀──────┼── tunnel ──────┼──────┘   llama-server :8765    │
-│  └ in-app chat           │                │      └ agent.py watchdog       │
-└──────────────────────────┘                └────────────────────────────────┘
+Local client → 127.0.0.1 → Jupyter relay ─────────────┐
+                                                      ├→ model service on Colab
+External client → Cloudflare → protected API gateway ─┘
+                    optional       on the runtime
 ```
 
 - Colaunch uses the same Colab endpoints as Google's own [Colab extension for VS Code](https://github.com/googlecolab/colab-vscode): it assigns and unassigns runtimes, and reads the account's compute units.
-- On the runtime it opens Colab's terminal and puts a small agent there (`internal/agent/agent.py`, standard library only). The agent tunnels TCP connections over the terminal, so ports reach `127.0.0.1` without anything public.
-- The agent's **watchdog** stops the runtime at the time you set, when it has been idle, and when the budget runs out at the account's rate, by asking Colab to unassign it as `google.colab.runtime.unassign()` does. It runs on the runtime, so it holds with the app closed, the laptop asleep or the phone off.
+- Local web and API traffic uses a dedicated Jupyter kernel. Deployment commands and TCP forwards use SSH with a terminal fallback. Public access is off by default.
+- The runtime **watchdog** asks Colab to unassign the machine on an installed schedule, idle timeout or estimated budget deadline. Deadline estimates require a known consumption rate. Other runtimes on the same account can affect the balance. Check protection status and any release warnings in the app.
 - The llama plugin downloads a prebuilt llama.cpp for CUDA ([built by this repository](.github/workflows/llama-cuda.yml)), or builds it when that doesn't run, and the GGUF files, then serves them with `llama-server`.
 
 More in [docs/architecture.md](docs/architecture.md).

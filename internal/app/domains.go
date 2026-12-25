@@ -47,6 +47,7 @@ type domainsState struct {
 	bindOpen    bool
 	bindSession string
 	bindPort    int
+	bindKind    plugins.PortKind
 	bindName    string
 	bindConfig  string
 	bindChecked bool
@@ -445,22 +446,27 @@ func exposedWithoutAccess(k plugins.PortKind, d core.DomainConfig) bool {
 	return (k == plugins.PortWeb || k == plugins.PortComfy) && !d.Protected()
 }
 
-// domainLink shows, under a forwarded port, the domain it's published on,
+// domainLink shows, under a runtime port, the domain it's published on,
 // or what publishes it on one.
-func (a *App) domainLink(c *ui.Context, s *core.Session, f *core.ForwardState) {
+func (a *App) domainLink(c *ui.Context, s *core.Session, port plugins.Port) {
 	t := c.Theme()
 	r := &a.domains
-	if !core.Shareable(f.Port.Kind) {
+	if !publishable(port) {
 		return
 	}
-	l := s.DomainLink(f.Port.Remote)
+	l := s.DomainLink(port.Remote)
 	set := &a.m.Settings.Risky
 	if l == nil && (!set.PublicLinks || len(set.Domains) == 0) {
 		return
 	}
 	ui.Column(c.Key("domain")).Gap(6).Children(func() {
 		switch {
+		case l != nil && l.Stopping:
+			ui.Text(c, i18n.T("modelui.disconnecting")).FontSize(13)
 		case l != nil && l.URL != "":
+			if l.Err != "" {
+				ui.Text(c, l.Err).FontSize(12).TextColor(t.Danger)
+			}
 			ui.Column(c).Gap(6).Padding(8, 10).Radius(8).Border(1, t.Danger).Children(func() {
 				if l.Protected {
 					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -476,7 +482,7 @@ func (a *App) domainLink(c *ui.Context, s *core.Session, f *core.ForwardState) {
 						openURL(l.URL)
 					}
 					if labeledButton(c, iconStop, i18n.T("domain.disconnect"), false).TextColor(t.Danger).Clicked() {
-						a.m.StopDomainLink(s, f.Port.Remote)
+						a.m.StopDomainLink(s, port.Remote)
 					}
 				})
 			})
@@ -485,7 +491,7 @@ func (a *App) domainLink(c *ui.Context, s *core.Session, f *core.ForwardState) {
 				ui.Spinner(c)
 				ui.Text(c, i18n.F("domain.starting", l.Hostname)).FontSize(13).Grow(1).Shrink(1)
 				if ui.Button(c, i18n.T("cancel")).Clicked() {
-					a.m.StopDomainLink(s, f.Port.Remote)
+					a.m.StopDomainLink(s, port.Remote)
 				}
 			})
 		default:
@@ -495,20 +501,18 @@ func (a *App) domainLink(c *ui.Context, s *core.Session, f *core.ForwardState) {
 			if !set.PublicLinks || len(set.Domains) == 0 {
 				return
 			}
-			noKey := f.Port.Kind == plugins.PortOpenAI && (s.Result == nil || s.Result.APIKey == "")
-			if r.bindOpen && r.bindSession == s.ID && r.bindPort == f.Port.Remote && !noKey {
-				a.domainPicker(c, s, f)
+			noKey := needsSourceKey(s, port)
+			if r.bindOpen && r.bindSession == s.ID && r.bindPort == port.Remote && !noKey {
+				a.domainPicker(c, s, port)
 				return
 			}
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 				if labeledButton(c, iconGlobe, i18n.T("domain.publish"), false).TextColor(t.Danger).Disabled(noKey).Clicked() {
-					r.bindOpen, r.bindSession, r.bindPort, r.bindName, r.bindChecked = true, s.ID, f.Port.Remote, f.Port.Name, false
+					r.bindKind = port.Kind
+					r.bindOpen, r.bindSession, r.bindPort, r.bindName, r.bindChecked = true, s.ID, port.Remote, port.Name, false
 					if _, ok := a.m.Domain(r.bindConfig); !ok {
 						r.bindConfig = set.Domains[0].ID
 					}
-				}
-				if noKey {
-					ui.Text(c, i18n.T("share.needs_key")).FontSize(12).TextColor(t.Warning).Shrink(1)
 				}
 			})
 		}
@@ -517,7 +521,7 @@ func (a *App) domainLink(c *ui.Context, s *core.Session, f *core.ForwardState) {
 
 // domainPicker chooses the domain a port goes on, says what Cloudflare must
 // have, and warns before it's published.
-func (a *App) domainPicker(c *ui.Context, s *core.Session, f *core.ForwardState) {
+func (a *App) domainPicker(c *ui.Context, s *core.Session, port plugins.Port) {
 	t := c.Theme()
 	r := &a.domains
 	d, _ := a.m.Domain(r.bindConfig)
@@ -543,15 +547,18 @@ func (a *App) domainPicker(c *ui.Context, s *core.Session, f *core.ForwardState)
 			}
 		})
 		host := d.Host()
-		service := fmt.Sprintf("http://localhost:%d", f.Port.Remote)
+		service := fmt.Sprintf("http://localhost:%d", port.Remote)
+		if port.Kind == core.PortGateway {
+			service = gatewayUpstream(port.Remote)
+		}
 		if d.Mode == core.DomainToken {
 			ui.Text(c, i18n.F("domain.target", host, service)).FontSize(12).TextColor(t.TextMuted)
 			ui.Checkbox(c.Key("domain-done"), &r.bindChecked, i18n.F("domain.target_done", host, service))
 		}
-		if bs, bl := a.m.DomainBinding(d.ID); bl != nil && !(bs == s && bl.Remote == f.Port.Remote) {
+		if bs, bl := a.m.DomainBinding(d.ID); bl != nil && !(bs == s && bl.Remote == port.Remote) {
 			ui.Text(c, i18n.F("domain.moves", domainName(d), fmt.Sprintf("%s :%d", shortTitle(bs), bl.Remote))).FontSize(12).TextColor(t.Warning)
 		}
-		if exposedWithoutAccess(f.Port.Kind, d) {
+		if exposedWithoutAccess(port.Kind, d) {
 			riskyWarning(c, i18n.T("domain.gpu_warning"))
 		}
 		ready := d.ID != "" && d.Complete() == nil && (d.Mode != core.DomainToken || r.bindChecked)
@@ -578,10 +585,8 @@ func (a *App) domainDialog(c *ui.Context) {
 	s := a.m.Session(r.bindSession)
 	text := i18n.T("domain.confirm_text")
 	if s != nil {
-		for _, f := range s.Forwards {
-			if f.Port.Remote == r.bindPort && exposedWithoutAccess(f.Port.Kind, d) {
-				text += "\n\n" + i18n.T("domain.gpu_warning")
-			}
+		if exposedWithoutAccess(r.bindKind, d) {
+			text += "\n\n" + i18n.T("domain.gpu_warning")
 		}
 	}
 	if bs, bl := a.m.DomainBinding(d.ID); bl != nil && !(bs == s && bl.Remote == r.bindPort) {

@@ -119,12 +119,14 @@ func (a *App) riskyDialog(c *ui.Context) {
 func unforwardedPorts(s *core.Session) []plugins.Port {
 	seen := map[int]bool{}
 	for _, f := range s.Forwards {
-		seen[f.Port.Remote] = true
+		if f.Port.Kind.HTTP() {
+			seen[f.Port.Remote] = true
+		}
 	}
 	var ports []plugins.Port
 	if s.Result != nil {
 		for _, p := range s.Result.Ports {
-			if !seen[p.Remote] && core.Shareable(p.Kind) {
+			if !seen[p.Remote] && p.Kind.HTTP() && !gatewayRemote(s, p.Remote) {
 				seen[p.Remote] = true
 				ports = append(ports, p)
 			}
@@ -132,7 +134,13 @@ func unforwardedPorts(s *core.Session) []plugins.Port {
 	}
 	var orphans []int
 	for remote, l := range s.Public {
-		if !seen[remote] && l.Live() {
+		if !seen[remote] && l.Live() && !gatewayRemote(s, remote) {
+			seen[remote] = true
+			orphans = append(orphans, remote)
+		}
+	}
+	for remote, l := range s.Domains {
+		if !seen[remote] && l.Live() && !gatewayRemote(s, remote) {
 			orphans = append(orphans, remote)
 		}
 	}
@@ -148,15 +156,12 @@ func unforwardedPorts(s *core.Session) []plugins.Port {
 func (a *App) unforwardedLinks(c *ui.Context, s *core.Session, ports []plugins.Port) {
 	t := c.Theme()
 	for _, p := range ports {
-		if s.PublicLink(p.Remote) == nil && !a.m.Settings.Risky.PublicLinks {
-			continue
-		}
 		ui.Column(c.Key(fmt.Sprintf("unforwarded-%d", p.Remote))).Gap(6).Children(func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 				ui.Text(c, strings.TrimSpace(fmt.Sprintf("%s :%d", p.Name, p.Remote))).Bold().FontSize(13).Shrink(1)
 				ui.Text(c, i18n.T("share.ui_no_forward")).FontSize(12).TextColor(t.Warning)
 			})
-			a.publicLink(c, s, p)
+			a.portActions(c, s, p, nil)
 		})
 	}
 }
@@ -167,7 +172,7 @@ func (a *App) unforwardedLinks(c *ui.Context, s *core.Session, ports []plugins.P
 // unverified, with the reason and a way to check the same address again.
 func (a *App) publicLink(c *ui.Context, s *core.Session, port plugins.Port) {
 	t := c.Theme()
-	if !core.Shareable(port.Kind) {
+	if !publishable(port) {
 		return
 	}
 	l := s.PublicLink(port.Remote)
@@ -235,7 +240,7 @@ func (a *App) publicLink(c *ui.Context, s *core.Session, port plugins.Port) {
 			if !on {
 				return
 			}
-			noKey := port.Kind == plugins.PortOpenAI && (s.Result == nil || s.Result.APIKey == "")
+			noKey := needsSourceKey(s, port)
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 				b := labeledButton(c, iconGlobe, i18n.T("share.make"), false).TextColor(t.Danger).Disabled(noKey)
 				if b.Clicked() {
@@ -243,6 +248,7 @@ func (a *App) publicLink(c *ui.Context, s *core.Session, port plugins.Port) {
 					r.shareSession, r.sharePort, r.shareName, r.shareConfirm = s.ID, port.Remote, port.Name, true
 				}
 				if noKey {
+					ui.Text(c, i18n.T("modelui.noKey")).FontSize(12).TextColor(t.Warning).Shrink(1)
 					ui.Text(c, i18n.T("share.needs_key")).FontSize(12).TextColor(t.Warning).Shrink(1)
 				}
 			})

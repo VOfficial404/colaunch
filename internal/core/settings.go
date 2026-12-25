@@ -15,6 +15,7 @@ import (
 
 	"colaunch/internal/colab"
 	"colaunch/internal/google"
+	"colaunch/internal/i18n"
 	"colaunch/internal/plugins"
 )
 
@@ -52,6 +53,8 @@ type Settings struct {
 	KeepFailed bool `json:"keep_failed"`
 	// Deploy is the deploy form as it was last.
 	Deploy DeployForm `json:"deploy"`
+	// SecretFields remembers password field names across plugin changes.
+	SecretFields map[string][]string `json:"secret_fields,omitempty"`
 	// Notifications are where notices go; their secrets are in Secrets.
 	Notifications Notifications `json:"notifications"`
 	// Risky are features that make Colab likelier to end runtimes or
@@ -212,6 +215,7 @@ type accountRecord struct {
 type sessionRecord struct {
 	ID           string            `json:"id"`
 	RuntimeID    string            `json:"runtime_id"`
+	StopPending  bool              `json:"stop_pending,omitempty"`
 	Account      string            `json:"account"`
 	Spec         colab.Spec        `json:"spec"`
 	Plugin       string            `json:"plugin"`
@@ -219,6 +223,7 @@ type sessionRecord struct {
 	Guards       Guards            `json:"guards"`
 	Created      time.Time         `json:"created"`
 	StartBalance float64           `json:"start_balance"`
+	BalanceKnown bool              `json:"balance_known,omitempty"`
 	Result       *plugins.Result   `json:"result,omitempty"`
 	Extra        []plugins.Port    `json:"extra_ports,omitempty"`
 	VRAM         int64             `json:"vram_mb"`
@@ -298,8 +303,7 @@ func putSecret(sec Secrets, key string, value []byte) error {
 }
 
 // splitSecret takes the password fields out of a copy of values.
-func splitSecret(plugin string, values map[string]string) (public, secret map[string]string) {
-	keys := passwordFields(plugin)
+func splitSecret(keys []string, values map[string]string) (public, secret map[string]string) {
 	if values == nil {
 		return nil, nil
 	}
@@ -327,14 +331,22 @@ func (m *Manager) settingsToSave() Settings {
 	out := m.Settings
 	out.Deploy.Values = make(map[string]map[string]string, len(m.Settings.Deploy.Values))
 	for plugin, values := range m.Settings.Deploy.Values {
-		public, secret := splitSecret(plugin, values)
+		keys := m.rememberFields(plugin)
+		public, secret := splitSecret(keys, values)
 		out.Deploy.Values[plugin] = public
-		for _, k := range passwordFields(plugin) {
-			if err := putSecret(m.Secrets, settingSecretKey(plugin, k), []byte(secret[k])); err != nil {
-				log.Printf("settings: keeping %s's %s: %v", plugin, k, err)
+		for _, k := range keys {
+			key := settingSecretKey(plugin, k)
+			if v, present := values[k]; !present || v == "" && !m.presetLoaded[key] {
+				continue
 			}
+			if err := putSecret(m.Secrets, key, []byte(secret[k])); err != nil {
+				m.secretWarning()
+				continue
+			}
+			m.presetLoaded[key] = secret[k] != ""
 		}
 	}
+	out.SecretFields = m.Settings.SecretFields
 	out.Notifications.Channels = m.channelsToSave()
 	out.Risky.Domains = m.domainsToSave()
 	return out
@@ -344,6 +356,15 @@ func (m *Manager) settingsToSave() Settings {
 // settings, and reports whether settings.json had any, written before
 // they were kept apart, to write it again without them.
 func (m *Manager) loadSettingSecrets() (plain bool) {
+	m.presetLoaded = map[string]bool{}
+	m.rememberPluginFields()
+	for id, fields := range m.Settings.SecretFields {
+		for _, k := range fields {
+			if m.Settings.Deploy.Values[id][k] != "" {
+				plain = true
+			}
+		}
+	}
 	for _, p := range plugins.All() {
 		for _, k := range passwordFields(p.ID()) {
 			values := m.Settings.Deploy.Values[p.ID()]
@@ -360,6 +381,7 @@ func (m *Manager) loadSettingSecrets() (plain bool) {
 				m.Settings.Deploy.Values[p.ID()] = values
 			}
 			values[k] = string(b)
+			m.presetLoaded[settingSecretKey(p.ID(), k)] = true
 		}
 	}
 	if m.loadChannelSecrets() {
@@ -377,62 +399,111 @@ type sessionSecret struct {
 	APIKey string            `json:"api_key,omitempty"`
 }
 
-// recordToSave returns a session as state.json keeps it, without the
-// values of password fields and the API key, which it keeps in Secrets.
-func (m *Manager) recordToSave(r sessionRecord) sessionRecord {
+// Reloads can add password fields but cannot declassify existing values.
+func (m *Manager) rememberFields(id string, keys ...string) []string {
+	if m.Settings.SecretFields == nil {
+		m.Settings.SecretFields = map[string][]string{}
+	}
+	fields := m.Settings.SecretFields[id]
+	for _, k := range append(passwordFields(id), keys...) {
+		if !slices.Contains(fields, k) {
+			fields = append(fields, k)
+		}
+	}
+	if len(fields) != 0 {
+		m.Settings.SecretFields[id] = fields
+	}
+	return fields
+}
+
+func (m *Manager) rememberPluginFields() {
+	for _, p := range plugins.All() {
+		m.rememberFields(p.ID())
+	}
+}
+
+func (m *Manager) secretWarning() {
+	msg := i18n.T("secrets.unavailable")
+	log.Print(msg)
+	m.Notify("error", i18n.T("secrets.title"), msg)
+}
+
+// Strip credentials even when the store cannot be read. Never replace
+// an unread bundle with a partial set of values.
+func (m *Manager) recordToSave(s *Session) sessionRecord {
+	if s.secretUnread {
+		m.loadSessionSecrets(s)
+	}
+	r := s.sessionRecord
+	s.secretFields = m.rememberFields(r.Plugin, s.secretFields...)
 	var sec sessionSecret
-	r.Values, sec.Values = splitSecret(r.Plugin, r.Values)
+	r.Values, sec.Values = splitSecret(s.secretFields, r.Values)
 	if r.Result != nil {
 		res := *r.Result
 		sec.APIKey, res.APIKey = res.APIKey, ""
 		r.Result = &res
 	}
-	if r.ID == "" {
+	// Session credentials expire together when the session ends. A partial
+	// result or a plugin dropping a field must not erase the previous value.
+	for k, v := range s.savedSecret.Values {
+		if sec.Values == nil {
+			sec.Values = map[string]string{}
+		}
+		if sec.Values[k] == "" {
+			sec.Values[k] = v
+		}
+	}
+	if sec.APIKey == "" {
+		sec.APIKey = s.savedSecret.APIKey
+	}
+	if r.ID == "" || s.secretUnread || len(sec.Values) == 0 && sec.APIKey == "" {
 		return r
 	}
-	var b []byte
-	if len(sec.Values) > 0 || sec.APIKey != "" {
-		b, _ = json.Marshal(sec)
-	}
+	b, _ := json.Marshal(sec)
 	if err := putSecret(m.Secrets, sessionSecretKey(r.ID), b); err != nil {
-		log.Printf("state: keeping session %s's secrets: %v", r.ID, err)
+		m.secretWarning()
+	} else {
+		s.savedSecret = sec
 	}
 	return r
 }
 
-// loadSessionSecrets puts a session's secrets back, and reports whether
-// state.json had them, written before they were kept apart.
-func (m *Manager) loadSessionSecrets(r *sessionRecord) (plain bool) {
-	for _, k := range passwordFields(r.Plugin) {
-		if r.Values[k] != "" {
+// loadSessionSecrets restores the bundle and detects legacy plaintext.
+func (m *Manager) loadSessionSecrets(s *Session) (plain bool) {
+	var sec sessionSecret
+	if s.ID != "" {
+		b, err := m.Secrets.Get(sessionSecretKey(s.ID))
+		s.secretUnread = err != nil || len(b) > 0 && json.Unmarshal(b, &sec) != nil
+		if s.secretUnread {
+			sec = sessionSecret{}
+			m.secretWarning()
+		}
+	}
+	s.savedSecret = sec
+	var keys []string
+	for k := range sec.Values {
+		keys = append(keys, k)
+	}
+	s.secretFields = m.rememberFields(s.Plugin, keys...)
+	for _, k := range s.secretFields {
+		if s.Values[k] != "" {
 			plain = true
 		}
 	}
-	if r.Result != nil && r.Result.APIKey != "" {
-		plain = true
-	}
-	if r.ID == "" {
-		return plain
-	}
-	b, err := m.Secrets.Get(sessionSecretKey(r.ID))
-	if err != nil || len(b) == 0 {
-		return plain
-	}
-	var sec sessionSecret
-	if err := json.Unmarshal(b, &sec); err != nil {
-		log.Printf("state: session %s's secrets: %v", r.ID, err)
-		return plain
-	}
 	for k, v := range sec.Values {
-		if r.Values == nil {
-			r.Values = map[string]string{}
+		if s.Values == nil {
+			s.Values = map[string]string{}
 		}
-		if r.Values[k] == "" {
-			r.Values[k] = v
+		if s.Values[k] == "" {
+			s.Values[k] = v
 		}
 	}
-	if r.Result != nil && r.Result.APIKey == "" {
-		r.Result.APIKey = sec.APIKey
+	if s.Result != nil {
+		if s.Result.APIKey != "" {
+			plain = true
+		} else {
+			s.Result.APIKey = sec.APIKey
+		}
 	}
 	return plain
 }

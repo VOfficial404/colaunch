@@ -31,6 +31,8 @@ func portKindName(k plugins.PortKind) string {
 	switch k {
 	case plugins.PortWeb:
 		return i18n.T("tasks.kind_web")
+	case plugins.PortAPI:
+		return i18n.T("tasks.kind_api")
 	case plugins.PortOpenAI:
 		return i18n.T("tasks.kind_openai")
 	}
@@ -79,6 +81,12 @@ func (a *App) taskReviewPage(c *ui.Context) {
 				doesLine(c, i18n.T("tasks.does_ports"), t.Text, true)
 				for _, port := range m.Ports {
 					ui.Text(c, i18n.F("tasks.port_line", port.Name, port.Remote, port.Local, portKindName(port.Kind))).Font("monospace").FontSize(12).PaddingX(18).Selectable()
+					if port.Kind == plugins.PortAPI {
+						doesLine(c, i18n.F("modelui.native", "/"+strings.Trim(port.Path, "/")), t.Text, false)
+					}
+					if port.BearerField != "" {
+						doesLine(c, i18n.F("tasks.bearer_review", port.BearerField, port.Remote), t.Warning, false)
+					}
 				}
 			}
 			if m.HFToken {

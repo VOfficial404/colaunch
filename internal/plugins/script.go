@@ -186,21 +186,9 @@ func LoadScriptPlugin(dir string) (*ScriptPlugin, error) {
 	if len(m.Name) == 0 {
 		m.Name = Text{"en": m.ID}
 	}
-	for i, f := range m.Fields {
-		if f.Kind == "" {
-			m.Fields[i].Kind = FieldText
-		}
-		if len(f.Label) == 0 {
-			m.Fields[i].Label = Text{"en": f.Key}
-		}
-	}
-	for i, p := range m.Ports {
-		if p.Local == 0 {
-			m.Ports[i].Local = p.Remote
-		}
-		if p.Kind == "" {
-			m.Ports[i].Kind = PortTCP
-		}
+	normalize(&m)
+	if err := ValidateTask(m, string(script)); err != nil {
+		return nil, fmt.Errorf("%s: %w", dir, err)
 	}
 	return &ScriptPlugin{Dir: dir, Manifest: m, Meta: meta, Readme: string(readme), script: string(script)}, nil
 }

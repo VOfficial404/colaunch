@@ -580,7 +580,7 @@ func (s *secrets) Get(key string) ([]byte, error) {
 		if v, ok := s.load()[key]; ok {
 			return []byte(v), nil
 		}
-		return nil, err
+		return nil, nil // Missing is distinct from an unreadable credential.
 	}
 	if v, ok := s.load()[key]; ok {
 		return []byte(v), nil

@@ -64,6 +64,24 @@ func taskViews(t *testing.T, a *App) map[string]func() {
 	}
 }
 
+func TestEditNativeAPI(t *testing.T) {
+	p := reviewPack()
+	p.Manifest.Fields = append(p.Manifest.Fields, plugins.Field{Key: "credential", Kind: plugins.FieldPassword})
+	p.Manifest.Ports = []plugins.Port{{Name: "Vector", Kind: plugins.PortAPI, Remote: 8800, Local: 8900, Path: "/embeddings", BearerField: "credential"}}
+	sp, err := plugins.Install(p, t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newTaskEditor(sp, false)
+	if got := e.manifest().Ports[0]; got != p.Manifest.Ports[0] || portKindName(got.Kind) == portKindName(plugins.PortTCP) {
+		t.Fatalf("editor lost API settings: %+v", got)
+	}
+	e.ports[0].kind = indexOf(editPortKinds, plugins.PortWeb)
+	if e.manifest().Ports[0].BearerField != "" {
+		t.Error("changing a port type kept credentials attached to a web page")
+	}
+}
+
 func taskApp(t *testing.T) (*App, *ui.Tester) {
 	i18n.SetLang("en")
 	a := newTestApp(t)

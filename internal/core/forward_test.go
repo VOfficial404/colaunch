@@ -172,7 +172,7 @@ func TestComfyForwardRefusalAndReconnect(t *testing.T) {
 	m.http = proxy.Client()
 	wait := forwardPosts(t, m)
 	p := plugins.Port{Name: "ComfyUI", Remote: 8188, Kind: plugins.PortComfy, Path: "/"}
-	s := &Session{rid: "test-runtime", Phase: PhaseRunning, announceComfy: true}
+	s := &Session{rid: "test-runtime", Phase: PhaseRunning, announceHTTP: plugins.PortComfy}
 	m.Sessions = []*Session{s}
 	readyNotices := 0
 	m.Notify = func(kind, _, _ string) {

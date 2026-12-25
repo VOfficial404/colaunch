@@ -13,7 +13,7 @@ import (
 	"colaunch/internal/agent"
 	"colaunch/internal/cloudflare"
 	"colaunch/internal/colab"
-	"colaunch/internal/plugins"
+	"colaunch/internal/i18n"
 )
 
 // How a domain configuration reaches Cloudflare.
@@ -206,6 +206,9 @@ func (m *Manager) SaveDomain(d DomainConfig) DomainConfig {
 	if d.ID == "" {
 		d.ID = newID()
 	}
+	if _, l := m.DomainBinding(d.ID); l != nil {
+		l.afterStop = nil
+	}
 	d.Name = strings.TrimSpace(d.Name)
 	d.Subdomain = strings.ToLower(strings.TrimSpace(d.Subdomain))
 	d.TunnelToken, d.APIToken = strings.TrimSpace(d.TunnelToken), strings.TrimSpace(d.APIToken)
@@ -260,16 +263,19 @@ type DomainLink struct {
 	Remote int
 	// Hostname is where it's served; URL is "https://"+Hostname once
 	// cloudflared has connected.
-	Hostname  string
-	URL       string
-	Starting  bool
-	Err       string
-	Protected bool
-	cancel    context.CancelFunc
+	Hostname             string
+	URL                  string
+	Starting             bool
+	Stopping             bool
+	launchDone, stopDone <-chan struct{}
+	Err                  string
+	Protected            bool
+	cancel               context.CancelFunc
+	afterStop            func() // confirmed move to another port
 }
 
 // Live reports whether the link is up, or on its way.
-func (l *DomainLink) Live() bool { return l != nil && (l.Starting || l.URL != "") }
+func (l *DomainLink) Live() bool { return l != nil && (l.Starting || l.Stopping || l.URL != "") }
 
 // DomainLink is the domain link of a port of the session's runtime, nil
 // for none.
@@ -327,34 +333,16 @@ var domainShell = func(m *Manager, ctx context.Context, s *Session, a *Account) 
 var openDomain = agent.OpenDomain
 
 // stopDomain stops it.
-var stopDomain = agent.StopDomain
+var stopDomain = func(ctx context.Context, sh colab.Transport, config string) error {
+	return agent.StopDomain(ctx, confirmedStop{sh}, config)
+}
 
 // StartDomainLink serves a port of a running session on the hostname of the
 // configuration config, in the background; s.Domains says how it goes.
 // Call it from the main thread.
 func (m *Manager) StartDomainLink(s *Session, remote int, config string) error {
-	if !m.Settings.Risky.PublicLinks {
-		return ErrPublicLinksOff
-	}
-	if s.Phase != PhaseRunning {
-		return errors.New("the runtime isn't running")
-	}
-	var port *plugins.Port
-	for _, f := range s.Forwards {
-		if f.Port.Remote == remote {
-			p := f.Port
-			port = &p
-			break
-		}
-	}
-	if port == nil {
-		return fmt.Errorf("the runtime serves no port %d", remote)
-	}
-	if !Shareable(port.Kind) {
-		return fmt.Errorf("port %d serves no web page or API", remote)
-	}
-	if port.Kind == plugins.PortOpenAI && (s.Result == nil || s.Result.APIKey == "") {
-		return ErrPublicLinkNeedsKey
+	if _, err := m.publicationPort(s, remote); err != nil {
+		return err
 	}
 	d, ok := m.Domain(config)
 	if !ok {
@@ -364,10 +352,25 @@ func (m *Manager) StartDomainLink(s *Session, remote int, config string) error {
 		return err
 	}
 	if bs, bl := m.DomainBinding(config); bl != nil {
-		if bs == s && bl.Remote == remote {
+		if bs == s && bl.Remote == remote && !bl.Stopping {
 			return nil
 		}
-		return ErrDomainBound
+		// The move confirmation calls Stop and Start in the same turn.
+		// Never let a late stop kill the new process with the same ID.
+		if !bl.Stopping || bl.afterStop != nil || s.Domains[remote].Live() {
+			return ErrDomainBound
+		}
+		gen, _ := s.liveGeneration()
+		gateway := s.gatewayAt(remote)
+		bl.afterStop = func() {
+			if !s.currentGeneration(gen) || s.gatewayAt(remote) != gateway || !m.Settings.Risky.PublicLinks {
+				return
+			}
+			if err := m.StartDomainLink(s, remote, config); err != nil {
+				m.Notify("error", s.Title(), errText(err))
+			}
+		}
+		return nil
 	}
 	if old := s.Domains[remote]; old.Live() {
 		return fmt.Errorf("port %d is already on %s: disconnect it first", remote, old.Hostname)
@@ -376,8 +379,13 @@ func (m *Manager) StartDomainLink(s *Session, remote int, config string) error {
 	if a == nil {
 		return errors.New("no account")
 	}
+	gen, live := s.liveGeneration()
+	if !live {
+		return errReplaced
+	}
+	done := make(chan struct{})
 	ctx, cancel := context.WithCancel(m.ctx)
-	l := &DomainLink{Config: config, Remote: remote, Hostname: d.Host(), Starting: true, Protected: d.Protected(), cancel: cancel}
+	l := &DomainLink{launchDone: done, Config: config, Remote: remote, Hostname: d.Host(), Starting: true, Protected: d.Protected(), cancel: cancel}
 	if s.Domains == nil {
 		s.Domains = map[int]*DomainLink{}
 	}
@@ -385,6 +393,7 @@ func (m *Manager) StartDomainLink(s *Session, remote int, config string) error {
 	title := s.Title()
 	m.logf(s, "Publishing port %d on %s…", remote, l.Hostname)
 	go func() {
+		defer close(done)
 		defer cancel()
 		token, host := d.TunnelToken, d.Host()
 		var err error
@@ -392,69 +401,95 @@ func (m *Manager) StartDomainLink(s *Session, remote int, config string) error {
 			token, host, err = publishDomain(ctx, d, remote)
 		}
 		var sh colab.Transport
-		if err == nil {
+		if err == nil && ctx.Err() == nil && s.currentGeneration(gen) {
 			sh, err = domainShell(m, ctx, s, a)
 		}
-		if err == nil {
+		uncertain := false
+		if err == nil && ctx.Err() == nil && s.currentGeneration(gen) {
 			err = openDomain(ctx, sh, d.ID, token)
-		}
-		if ctx.Err() != nil {
-			// Disconnected while it connected: make sure nothing is left.
-			if sh != nil {
-				sctx, scancel := context.WithTimeout(context.Background(), 30*time.Second)
-				stopDomain(sctx, sh, d.ID)
-				scancel()
+			if err != nil {
+				cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+				uncertain = stopDomain(cleanup, sh, d.ID) != nil
+				stop()
 			}
+		}
+		if ctx.Err() != nil || !s.currentGeneration(gen) {
 			return
 		}
-		if err != nil {
-			m.logf(s, "✗ Publishing port %d on %s: %s", remote, l.Hostname, errText(err))
-		} else {
-			m.logf(s, "Port %d is on https://%s — anyone who can reach the hostname can reach the port.", remote, host)
-		}
 		m.Post(func() {
-			if s.Domains[remote] != l {
+			if s.Domains[remote] != l || l.Stopping || !s.currentGeneration(gen) {
 				return
 			}
-			l.Starting = false
+			l.Starting = uncertain
 			if err != nil {
-				l.Err = errText(err)
+				l.Err = i18n.T("gateway.domain_failed")
+				if uncertain {
+					l.Err += " " + i18n.T("gateway.domain_stop")
+				}
 				m.Notify("error", title, l.Err)
 				return
 			}
+			// Registration alone cannot verify the user-configured origin.
 			l.Hostname, l.URL = host, "https://"+host
 		})
 	}()
 	return nil
 }
 
-// StopDomainLink disconnects a port from its domain: cloudflared stops and
-// its token leaves the runtime. The tunnel and DNS record stay on
-// Cloudflare. Call it from the main thread.
+// StopDomainLink keeps both the config and listener reserved until the
+// launch has exited and cloudflared has confirmed shutdown.
 func (m *Manager) StopDomainLink(s *Session, remote int) {
 	l := s.Domains[remote]
 	if l == nil {
 		return
 	}
-	delete(s.Domains, remote)
+	if l.Stopping {
+		l.afterStop = nil
+		return
+	}
 	if l.cancel != nil {
 		l.cancel()
 	}
-	a := m.Account(s.Account)
-	if a == nil || s.Ended() {
+	s.mu.Lock()
+	hasRuntime := s.rid != "" || s.shell != nil
+	s.mu.Unlock()
+	if !l.Live() || s.Ended() || !hasRuntime {
+		delete(s.Domains, remote)
 		return
 	}
-	m.logf(s, "Disconnecting port %d from %s.", remote, l.Hostname)
+	a := m.Account(s.Account)
+	gen, _ := s.liveGeneration()
+	done := make(chan struct{})
+	l.Stopping, l.stopDone = true, done
 	go func() {
+		defer close(done)
 		ctx, cancel := context.WithTimeout(m.ctx, time.Minute)
 		defer cancel()
-		sh, err := domainShell(m, ctx, s, a)
-		if err == nil {
-			err = stopDomain(ctx, sh, l.Config)
+		err := waitLaunch(ctx, l.launchDone)
+		if err == nil && a != nil && s.currentGeneration(gen) {
+			sh, e := domainShell(m, ctx, s, a)
+			err = e
+			if err == nil {
+				err = stopDomain(ctx, sh, l.Config)
+			}
 		}
-		if err != nil {
-			m.logf(s, "✗ Disconnecting port %d from %s: %s", remote, l.Hostname, errText(err))
-		}
+		m.Post(func() {
+			if s.Domains[remote] != l || !s.currentGeneration(gen) {
+				return
+			}
+			move := l.afterStop
+			l.afterStop = nil
+			if err != nil || a == nil {
+				l.Stopping, l.Err = false, i18n.T("gateway.domain_stop")
+				m.Notify("error", s.Title(), l.Err)
+				return
+			}
+			delete(s.Domains, remote)
+			m.finishDisabledGateway(s, remote)
+			if move != nil {
+				move()
+			}
+		})
 	}()
 }
 

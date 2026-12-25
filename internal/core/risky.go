@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -76,7 +75,68 @@ func WebTask(p plugins.Plugin) bool {
 
 // Shareable reports whether a port of this kind can have a public link.
 func Shareable(k plugins.PortKind) bool {
-	return k == plugins.PortWeb || k == plugins.PortOpenAI || k == plugins.PortComfy
+	return k == plugins.PortWeb || k == plugins.PortOpenAI || k == plugins.PortComfy || k == PortGateway
+}
+
+func (s *Session) declaredPort(remote int) (plugins.Port, bool) {
+	if remote > 0 && remote <= 65535 {
+		if s.Result != nil {
+			for _, p := range s.Result.Ports {
+				if p.Remote == remote {
+					return p, true
+				}
+			}
+		}
+		for _, f := range s.Forwards {
+			if !f.Extra && f.Port.Remote == remote {
+				return f.Port, true
+			}
+		}
+	}
+	return plugins.Port{}, false
+}
+
+func (m *Manager) allowSharing(s *Session) error {
+	if !m.Settings.Risky.PublicLinks {
+		return ErrPublicLinksOff
+	}
+	if s.Phase != PhaseRunning {
+		return errors.New(i18n.T("gateway.runtime"))
+	}
+	if s.sharingBlocked {
+		return errors.New(i18n.T("gateway.stale"))
+	}
+	return nil
+}
+
+func (m *Manager) publicationPort(s *Session, remote int) (plugins.Port, error) {
+	if err := m.allowSharing(s); err != nil {
+		return plugins.Port{}, err
+	}
+	if g := s.gatewayAt(remote); g != nil {
+		p, ready := s.GatewayPort(remote)
+		if !ready || g.disable {
+			return p, errors.New(i18n.T("gateway.stop_first"))
+		}
+		return p, nil
+	}
+	p, ok := s.declaredPort(remote)
+	if !ok || p.Kind == PortGateway {
+		return plugins.Port{}, errors.New(i18n.T("gateway.source"))
+	}
+	if s.ModelAPI(remote).active() {
+		return p, errors.New(i18n.T("gateway.stop_first"))
+	}
+	if p.Kind == plugins.PortAPI {
+		return p, errors.New(i18n.T("gateway.required"))
+	}
+	if !Shareable(p.Kind) {
+		return p, errors.New(i18n.T("gateway.source"))
+	}
+	if p.Kind == plugins.PortOpenAI && (s.Result == nil || strings.TrimSpace(s.Result.APIKey) == "") {
+		return p, ErrPublicLinkNeedsKey
+	}
+	return p, nil
 }
 
 // PublicLink tracks a Cloudflare quick tunnel, independently of its latest
@@ -89,6 +149,7 @@ type PublicLink struct {
 	Starting bool
 	Checking bool
 	Stopping bool
+	stopDone <-chan struct{}
 	Verified bool
 
 	port       plugins.Port
@@ -123,36 +184,9 @@ var stopShare = agent.StopShare
 // StartPublicLink makes a public link to a port of a running session, in
 // the background; s.Public says how it goes. Call it from the main thread.
 func (m *Manager) StartPublicLink(s *Session, remote int) error {
-	if !m.Settings.Risky.PublicLinks {
-		return ErrPublicLinksOff
-	}
-	if s.Phase != PhaseRunning {
-		return errors.New("the runtime isn't running")
-	}
-	var port *plugins.Port
-	for _, f := range s.Forwards {
-		if f.Port.Remote == remote {
-			p := f.Port
-			port = &p
-			break
-		}
-	}
-	if port == nil && s.Result != nil {
-		for _, p := range s.Result.Ports {
-			if p.Remote == remote {
-				port = &p
-				break
-			}
-		}
-	}
-	if port == nil {
-		return fmt.Errorf("the runtime serves no port %d", remote)
-	}
-	if !Shareable(port.Kind) {
-		return fmt.Errorf("port %d serves no web page or API", remote)
-	}
-	if port.Kind == plugins.PortOpenAI && (s.Result == nil || s.Result.APIKey == "") {
-		return ErrPublicLinkNeedsKey
+	port, err := m.publicationPort(s, remote)
+	if err != nil {
+		return err
 	}
 	if s.Public[remote].Live() {
 		return nil
@@ -167,7 +201,7 @@ func (m *Manager) StartPublicLink(s *Session, remote int) error {
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
 	done := make(chan struct{})
-	l := &PublicLink{Remote: remote, Starting: true, port: *port, cancel: cancel, launchDone: done}
+	l := &PublicLink{Remote: remote, Starting: true, port: port, cancel: cancel, launchDone: done}
 	if s.Public == nil {
 		s.Public = map[int]*PublicLink{}
 	}
@@ -222,7 +256,7 @@ func (m *Manager) StartPublicLink(s *Session, remote int) error {
 			l.URL, l.Starting, l.Checking = base, false, true
 			m.logf(s, "%s", i18n.F("share.address_assigned", remote, base))
 		})
-		m.checkPublicLink(ctx, s, l, title, base, *port, err, func(context.Context) (colab.Transport, error) {
+		m.checkPublicLink(ctx, s, l, title, base, port, err, func(context.Context) (colab.Transport, error) {
 			return sh, nil
 		})
 	}()
@@ -267,6 +301,8 @@ func (m *Manager) checkPublicLink(ctx context.Context, s *Session, l *PublicLink
 		key := "share.public_answered"
 		if port.Kind == plugins.PortComfy {
 			key = "share.comfy_answered"
+		} else if port.Kind == PortGateway {
+			key = "gateway.verified"
 		} else if status >= 300 {
 			key = "share.redirect_answered"
 		}
@@ -300,23 +336,20 @@ func (m *Manager) StopPublicLink(s *Session, remote int) {
 		delete(s.Public, remote)
 		return
 	}
+	doneStop := make(chan struct{})
+	l.stopDone = doneStop
 	l.Stopping, l.Checking = true, false
 	a, done, title := m.Account(s.Account), l.launchDone, s.Title()
 	gen, _ := s.liveGeneration()
 	m.logf(s, "%s", i18n.F("share.closing_port", remote))
 	go func() {
+		defer close(doneStop)
 		ctx, cancel := context.WithTimeout(m.ctx, time.Minute)
 		defer cancel()
-		if done != nil {
-			select {
-			case <-done:
-			case <-ctx.Done():
-			}
-		}
-		var err error
+		err := waitLaunch(ctx, done)
 		if a == nil {
 			err = errors.New(i18n.T("share.account_missing"))
-		} else {
+		} else if err == nil {
 			var sh colab.Transport
 			sh, err = m.shellOfGeneration(ctx, s, a, gen)
 			if err == nil {
@@ -329,6 +362,7 @@ func (m *Manager) StopPublicLink(s *Session, remote int) {
 			}
 			if err == nil {
 				delete(s.Public, remote)
+				m.finishDisabledGateway(s, remote)
 				return
 			}
 			l.Stopping, l.Verified = false, false
@@ -347,6 +381,14 @@ func (m *Manager) StopAllPublicLinks() {
 		}
 	}
 	m.StopAllDomainLinks()
+	for _, s := range m.Sessions {
+		for source, g := range s.apis {
+			g.disable = true
+			if !s.linked(g.Remote) {
+				_ = m.StopModelAPI(s, source)
+			}
+		}
+	}
 }
 
 // publicPorts are the ports of the session that have a public link.
@@ -380,7 +422,7 @@ func leftShares(st *agent.Status) []string {
 	}
 	var ids []string
 	for id, p := range st.Plugins {
-		if (strings.HasPrefix(id, agent.SharePrefix) || strings.HasPrefix(id, agent.DomainPrefix)) && p.Running {
+		if (strings.HasPrefix(id, agent.SharePrefix) || strings.HasPrefix(id, agent.DomainPrefix) || strings.HasPrefix(id, agent.GatewayPrefix)) && p.Running {
 			ids = append(ids, id)
 		}
 	}

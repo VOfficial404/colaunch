@@ -99,6 +99,7 @@ func (m *Manager) addAccount(tok *google.Token, info *google.UserInfo) *Account 
 	m.Secrets.Set("account/"+info.Email, b)
 	rec := accountRecord{Email: info.Email, Name: info.Name, Picture: info.Picture, Added: time.Now()}
 	a := m.newAccount(rec, tok)
+	defer m.resumeAccount(a)
 	for i, old := range m.Accounts {
 		if old.Email == info.Email {
 			a.Added = old.Added

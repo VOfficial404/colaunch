@@ -58,11 +58,10 @@ func (f *ForwardState) ListeningAddress() string {
 
 // Address is the local service address once its required check has passed.
 func (f *ForwardState) Address() string {
-	if f.Port.Kind == plugins.PortComfy {
-		if !f.Verified || (f.checkedSSH != nil && !colab.Alive(f.checkedSSH)) ||
-			(f.kernel != nil && f.kernel.active() != f.checkedKernel) {
-			return ""
-		}
+	if f.Port.Kind.HTTP() && (!f.Verified || f.Checking || f.CheckErr != "" ||
+		(f.checkedSSH != nil && !colab.Alive(f.checkedSSH)) ||
+		(f.kernel != nil && (f.checkedKernel == nil || f.kernel.active() != f.checkedKernel))) {
+		return ""
 	}
 	return f.ListeningAddress()
 }
@@ -103,7 +102,7 @@ func (m *Manager) forwardPorts(s *Session, a *Account, gen int, ports, extra []p
 	if !legacyHTTP {
 		var relayPorts []int
 		for _, port := range ports {
-			if httpPort(port.Kind) && !slices.Contains(relayPorts, port.Remote) {
+			if port.Kind.HTTP() && !slices.Contains(relayPorts, port.Remote) {
 				relayPorts = append(relayPorts, port.Remote)
 			}
 		}
@@ -121,7 +120,7 @@ func (m *Manager) forwardPorts(s *Session, a *Account, gen int, ports, extra []p
 		}
 		fs := &ForwardState{Port: p, Extra: i >= len(ports)}
 		var portDial tunnel.ForwardDialer = dial
-		if k != nil && !fs.Extra && httpPort(p.Kind) {
+		if k != nil && !fs.Extra && p.Kind.HTTP() {
 			fs.kernel = k
 			portDial = tunnel.ForwardDialFunc(func(ctx context.Context, port int) (io.ReadWriteCloser, error) {
 				conn, err := m.dialKernelForward(ctx, s, k, port)
@@ -135,10 +134,12 @@ func (m *Manager) forwardPorts(s *Session, a *Account, gen int, ports, extra []p
 		opts := tunnel.ForwardOptions{
 			OnDialError: func(err error) {
 				m.logf(s, "%s", i18n.F("transport.forward_error", p.Remote, errText(err)))
-				if fs.kernel == nil && p.Kind == plugins.PortComfy {
+				if p.Kind.HTTP() {
 					m.Post(func() {
-						if m.hasForward(s, fs, gen) && fs.Verified && fs.f.LastDialError() != nil {
-							fs.Verified, fs.CheckErr = false, errText(fs.f.LastDialError())
+						if m.hasForward(s, fs, gen) && fs.Verified {
+							if last := fs.f.LastDialError(); last != nil {
+								fs.Verified, fs.CheckErr = false, errText(last)
+							}
 						}
 					})
 				}
@@ -229,10 +230,6 @@ func (m *Manager) hasForward(s *Session, f *ForwardState, gen int) bool {
 	return m.ctx.Err() == nil && s.currentGeneration(gen) && slices.Contains(s.Forwards, f)
 }
 
-func httpPort(kind plugins.PortKind) bool {
-	return kind == plugins.PortComfy || kind == plugins.PortWeb || kind == plugins.PortOpenAI
-}
-
 func (m *Manager) checkForward(s *Session, f *ForwardState, gen int) {
 	if f.kernel != nil {
 		m.checkKernelForwards(s, f.kernel, []*ForwardState{f})
@@ -276,7 +273,7 @@ func (m *Manager) checkForward(s *Session, f *ForwardState, gen int) {
 				return
 			}
 			f.Verified = true
-			m.comfyReady(s, f)
+			m.httpReady(s, f)
 		})
 	}()
 }
@@ -336,9 +333,7 @@ func (m *Manager) finishKernelCheck(s *Session, f *ForwardState, link *kernelLin
 			return
 		}
 		f.Verified = true
-		if f.Port.Kind == plugins.PortComfy {
-			m.comfyReady(s, f)
-		}
+		m.httpReady(s, f)
 	})
 }
 
@@ -411,13 +406,33 @@ func (m *Manager) observeKernelForwards(s *Session, k *kernelForwards, link *ker
 	})
 }
 
-func (m *Manager) comfyReady(s *Session, f *ForwardState) {
-	m.logf(s, "%s", i18n.F("forward.check_ready", f.f.Local))
-	if s.announceComfy {
-		s.announceComfy = false
-		m.Notify("success", s.Title(), f.URL())
-		m.alertReady(s)
+// Give model APIs priority over a companion web UI, independent of probe order.
+func primaryHTTP(ports []plugins.Port) plugins.PortKind {
+	for _, kind := range []plugins.PortKind{plugins.PortComfy, plugins.PortOpenAI, plugins.PortAPI, plugins.PortWeb} {
+		for _, port := range ports {
+			if port.Kind == kind {
+				return kind
+			}
+		}
 	}
+	return ""
+}
+
+func (m *Manager) httpReady(s *Session, f *ForwardState) {
+	if f.Port.Kind == plugins.PortComfy {
+		m.logf(s, "%s", i18n.F("forward.check_ready", f.f.Local))
+	}
+	if s.announceHTTP != f.Port.Kind || f.Address() == "" {
+		return
+	}
+	// Never include web paths or their query strings in a notification.
+	base := f.Port.APIBase("http://" + f.Address())
+	if base == "" || (f.Port.Kind == plugins.PortOpenAI && base != s.OpenAI()) {
+		return
+	}
+	s.announceHTTP = ""
+	m.Notify("success", s.Title(), base)
+	m.alertReady(s)
 }
 
 func (s *Session) forwardSSH() *colab.SSH {

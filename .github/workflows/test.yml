@@ -38,7 +38,8 @@ jobs:
       - name: Check the runtime's scripts
         run: |
           bash -n internal/plugins/llama.sh
-          ${{ matrix.python }} -m py_compile internal/agent/agent.py
+          bash -n internal/agent/share.sh
+          ${{ matrix.python }} -m py_compile internal/agent/agent.py internal/agent/gateway.py
       - name: Vet
         run: go vet ./...
       - name: Build
@@ -46,4 +47,9 @@ jobs:
       - name: Test
         env:
           COLAUNCH_TEST_PYTHON: ${{ matrix.python }}
-        run: go test ./...
+        run: go test -count=1 ./...
+      - name: Check concurrent use of sessions, connections and gateways
+        if: runner.os == 'Linux'
+        env:
+          COLAUNCH_TEST_PYTHON: ${{ matrix.python }}
+        run: go test -race -count=1 ./...

@@ -153,7 +153,7 @@ func TestKernelForwardsShareAuthAndPreserveAppTraffic(t *testing.T) {
 	defer m.Close()
 	noControlTransport(t, m)
 	wait := forwardPosts(t, m)
-	s := &Session{rid: "test-runtime", conn: old, Phase: PhaseRunning, announceComfy: true}
+	s := &Session{rid: "test-runtime", conn: old, Phase: PhaseRunning, announceHTTP: plugins.PortComfy}
 	m.Sessions = []*Session{s}
 	ready := 0
 	m.Notify = func(kind, _, text string) {
@@ -258,7 +258,7 @@ func TestKernelForwardOpeningFailureStaysOnRelay(t *testing.T) {
 			defer m.Close()
 			noControlTransport(t, m)
 			wait := forwardPosts(t, m)
-			s := &Session{rid: "test-runtime", conn: conn, Phase: PhaseRunning, announceComfy: true}
+			s := &Session{rid: "test-runtime", conn: conn, Phase: PhaseRunning, announceHTTP: plugins.PortComfy}
 			m.Sessions = []*Session{s}
 			m.openKernel = func(context.Context, *colab.Connection, *http.Client, ...int) (kernelRelay, error) {
 				opens.Add(1)
@@ -269,7 +269,7 @@ func TestKernelForwardOpeningFailureStaysOnRelay(t *testing.T) {
 			}, nil)
 			wait(func() bool { return len(s.Forwards) == 2 && !s.Forwards[0].Checking && !s.Forwards[1].Checking })
 			f := s.Forwards[0]
-			if f.Address() != "" || f.CheckErr == "" || !s.announceComfy || opens.Load() != tc.opens || lookups.Load() != tc.reload {
+			if f.Address() != "" || f.CheckErr == "" || s.announceHTTP != plugins.PortComfy || opens.Load() != tc.opens || lookups.Load() != tc.reload {
 				t.Fatalf("unexpected failed relay check: opens %d, refreshes %d, state %+v", opens.Load(), lookups.Load(), f)
 			}
 		})
@@ -299,7 +299,7 @@ func TestKernelForwardRechecksSameListenerAfterDrop(t *testing.T) {
 	defer m.Close()
 	noControlTransport(t, m)
 	wait := forwardPosts(t, m)
-	s := &Session{rid: "test-runtime", conn: &colab.Connection{Token: "old"}, Phase: PhaseRunning, announceComfy: true}
+	s := &Session{rid: "test-runtime", conn: &colab.Connection{Token: "old"}, Phase: PhaseRunning, announceHTTP: plugins.PortComfy}
 	m.Sessions = []*Session{s}
 	ready, alerts := 0, 0
 	m.Notify = func(kind, _, _ string) {
@@ -374,6 +374,7 @@ func TestReattachOpensKernelForwardWhileControlIsBusy(t *testing.T) {
 	var lookups atomic.Int32
 	a := runtimeRefresh(t, &colab.Connection{URL: "https://original.invalid/runtime", Token: "old"}, &lookups)
 	s := &Session{rid: "test-runtime", Phase: PhaseReattaching}
+	s.Account = a.Email
 	s.Result = &plugins.Result{Ports: []plugins.Port{{Remote: 8188, Kind: plugins.PortComfy}}}
 	m.Sessions = []*Session{s}
 	unlock, err := s.lockTransport(t.Context(), 0)
@@ -484,8 +485,10 @@ func TestStopCancelsKernelOpenAndDiscardsLateSuccess(t *testing.T) {
 	m := New(t.TempDir(), mapSecrets{})
 	defer m.Close()
 	wait := forwardPosts(t, m)
-	s := &Session{rid: "test-runtime", conn: &colab.Connection{Token: "test"}, Phase: PhaseRunning, announceComfy: true}
+	s := &Session{rid: "test-runtime", conn: &colab.Connection{Token: "test"}, Phase: PhaseRunning, announceHTTP: plugins.PortComfy}
 	m.Sessions = []*Session{s}
+	a := releaseAccount("owner@example.com", func(*http.Request) (int, string) { return 204, "" })
+	s.Account, m.Accounts = a.Email, []*Account{a}
 	started, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	r := localRelay(t, nil)
 	m.openKernel = func(ctx context.Context, _ *colab.Connection, _ *http.Client, _ ...int) (kernelRelay, error) {

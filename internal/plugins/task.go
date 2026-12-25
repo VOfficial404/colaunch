@@ -265,7 +265,7 @@ var (
 	fieldKeyPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,39}$`)
 	variants        = map[string]bool{"": true, "VARIANT_CPU": true, "VARIANT_GPU": true, "VARIANT_TPU": true}
 	fieldKinds      = map[FieldKind]bool{FieldText: true, FieldPassword: true, FieldNumber: true, FieldSelect: true, FieldSwitch: true}
-	portKinds       = map[PortKind]bool{PortWeb: true, PortOpenAI: true, PortTCP: true}
+	portKinds       = map[PortKind]bool{PortWeb: true, PortOpenAI: true, PortAPI: true, PortTCP: true}
 )
 
 // jupyterPort is Colab's own Jupyter server on the runtime.
@@ -278,6 +278,9 @@ func ValidateTask(m Manifest, script string) error {
 	bad := func(format string, args ...any) { errs = append(errs, fmt.Sprintf(format, args...)) }
 	if !idPattern.MatchString(m.ID) {
 		bad("the ID %q should be 1 to 41 lower-case letters, digits, - and _, starting with a letter or digit", m.ID)
+	}
+	if internalServiceID(m.ID) {
+		bad("the ID %q is reserved for runtime network services", m.ID)
 	}
 	if strings.TrimSpace(m.Name.In("en")) == "" {
 		bad("the task needs a name")
@@ -303,6 +306,9 @@ func ValidateTask(m Manifest, script string) error {
 			bad("%s: another field has the same key", name)
 		}
 		keys[f.Key] = true
+		if f.Kind == FieldPassword && f.Key != "" && f.Key == m.ModelField {
+			bad("%s: password fields cannot supply a public model name", name)
+		}
 		if !fieldKinds[f.Kind] {
 			bad("%s: the type %q should be text, password, number, select or switch", name, f.Kind)
 		}
@@ -349,9 +355,22 @@ func ValidateTask(m Manifest, script string) error {
 		}
 		remotes[p.Remote], locals[p.Local] = true, true
 		if !portKinds[p.Kind] {
-			bad("%s: the type %q should be web, openai or tcp", name, p.Kind)
+			bad("%s: the type %q should be web, openai, api or tcp", name, p.Kind)
 		}
-		if p.Path != "" && (!strings.HasPrefix(p.Path, "/") || strings.ContainsFunc(p.Path, unicode.IsSpace)) {
+		if p.BearerField != "" {
+			found := false
+			for _, field := range m.Fields {
+				if field.Key == p.BearerField && field.Kind == FieldPassword && field.Default == "" {
+					found = true
+				}
+			}
+			if !found || (p.Kind != PortAPI && p.Kind != PortOpenAI) {
+				bad("%s: bearer_field must reference a password field without a default on an api or openai port", name)
+			}
+		}
+		if p.Kind == PortAPI && !validAPIPath(p.Path) {
+			bad("%s: the API base path must be a local path without a query or fragment", name)
+		} else if p.Path != "" && (!strings.HasPrefix(p.Path, "/") || strings.ContainsFunc(p.Path, unicode.IsSpace)) {
 			bad("%s: the path should start with / and have no spaces", name)
 		}
 	}

@@ -53,6 +53,9 @@ type Manager struct {
 	// without secrets; any channel's sending is done apart.
 	Alert func(event, title, body string)
 
+	// Only an empty field previously loaded or saved can mean deletion.
+	presetLoaded map[string]bool
+
 	Settings Settings
 	Accounts []*Account
 	Sessions []*Session
@@ -105,10 +108,10 @@ func New(dir string, secrets Secrets) *Manager {
 	}
 	plainState := false
 	for _, r := range st.Sessions {
-		if m.loadSessionSecrets(&r) {
+		s := &Session{sessionRecord: r, Phase: PhaseReattaching}
+		if m.loadSessionSecrets(s) {
 			plainState = true
 		}
-		s := &Session{sessionRecord: r, Phase: PhaseReattaching}
 		s.init()
 		m.Sessions = append(m.Sessions, s)
 	}
@@ -127,7 +130,11 @@ func New(dir string, secrets Secrets) *Manager {
 func (m *Manager) PluginsDir() string { return filepath.Join(m.Dir, "plugins") }
 
 // ReloadPlugins loads the plugins folder again.
-func (m *Manager) ReloadPlugins() { m.PluginErrors = plugins.LoadDir(m.PluginsDir()) }
+func (m *Manager) ReloadPlugins() {
+	m.rememberPluginFields()
+	m.PluginErrors = plugins.LoadDir(m.PluginsDir())
+	m.rememberPluginFields()
+}
 
 // Start finds the runtimes of the sessions kept, and starts watching
 // balances and runtimes.
@@ -227,7 +234,7 @@ func (m *Manager) saveState() {
 	kept := map[string]bool{}
 	for _, s := range m.Sessions {
 		if !s.Ended() {
-			st.Sessions = append(st.Sessions, m.recordToSave(s.sessionRecord))
+			st.Sessions = append(st.Sessions, m.recordToSave(s))
 			kept[s.ID] = true
 		}
 	}
@@ -289,6 +296,9 @@ func (m *Manager) due(background, watch, balances bool) (accounts []*Account, se
 			continue
 		}
 		live[s.Account] = true
+		if watch && (s.Phase == PhaseDeploying || s.Phase == PhaseForwarding) && s.notices.pending() {
+			m.queueNotices(s)
+		}
 		if a := m.Account(s.Account); watch && a != nil && s.Phase == PhaseRunning {
 			sessions = append(sessions, watched{s, a})
 		}

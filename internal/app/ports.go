@@ -9,11 +9,11 @@ import (
 
 	"colaunch/internal/core"
 	"colaunch/internal/i18n"
-	"colaunch/internal/plugins"
 )
 
 type portsState struct {
 	session string
+	apiOpen map[string]bool
 	// remote and local are the ports as typed.
 	remote string
 	local  string
@@ -30,16 +30,16 @@ func (a *App) forwardHealth(c *ui.Context, s *core.Session, f *core.ForwardState
 	ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 		switch {
 		case f.Checking:
-			ui.Text(c, i18n.T("forward.checking")).TextColor(t.TextMuted).FontSize(12)
+			ui.Text(c, i18n.T("modelui.checking")).TextColor(t.TextMuted).FontSize(12)
 		case f.Address() != "":
-			ui.Text(c, i18n.T("forward.verified")).TextColor(t.Success).FontSize(12)
+			ui.Text(c, i18n.T("modelui.verified")).TextColor(t.Success).FontSize(12)
 		default:
-			ui.Text(c, i18n.T("forward.unavailable")).TextColor(t.Warning).FontSize(12)
+			ui.Text(c, i18n.T("modelui.unavailable")).TextColor(t.Warning).FontSize(12)
 			if f.CheckErr != "" {
 				ui.Text(c, shortError(f.CheckErr)).TextColor(t.Warning).FontSize(12).Selectable().Tooltip(f.CheckErr)
 			}
 		}
-		if !f.Checking && s.Phase == core.PhaseRunning && ui.Button(c, i18n.T("forward.retry")).Clicked() {
+		if f.ListeningAddress() != "" && !f.Checking && s.Phase == core.PhaseRunning && ui.Button(c, i18n.T("forward.retry")).Clicked() {
 			a.m.RetryForward(s, f)
 		}
 	})
@@ -90,7 +90,7 @@ func (a *App) portsPage(c *ui.Context) {
 			section(c.Key(s.ID), shortTitle(s)+" · "+s.Spec.String(), func() {
 				shown := 0
 				for _, f := range s.Forwards {
-					if p.hidden[f] {
+					if p.hidden[f] || gatewayRemote(s, f.Port.Remote) {
 						continue
 					}
 					shown++
@@ -101,9 +101,6 @@ func (a *App) portsPage(c *ui.Context) {
 								ui.Text(c, f.Err).TextColor(t.Danger).Grow(1)
 							} else {
 								ui.Text(c, i18n.F("ports.mapping", f.ListeningAddress(), f.Port.Remote)).Font("monospace").FontSize(13).Selectable().Grow(1)
-								if f.Port.Kind == plugins.PortComfy {
-									a.forwardHealth(c.Key("health"), s, f)
-								}
 								if f.Address() != "" {
 									ui.Text(c, i18n.F("ports.conns", f.Conns())).FontSize(12).TextColor(t.TextMuted)
 									if iconButton(c, iconCopy, i18n.T("copy")).Clicked() {
@@ -129,7 +126,7 @@ func (a *App) portsPage(c *ui.Context) {
 								}
 							}
 						})
-						a.publicLink(c, s, f.Port)
+						a.portActions(c, s, f.Port, f)
 					})
 				}
 				unforwarded := unforwardedPorts(s)
@@ -199,4 +196,5 @@ func (a *App) portsPage(c *ui.Context) {
 		})
 	}, nil)
 	a.shareDialog(c)
+	a.domainDialog(c)
 }

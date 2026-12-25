@@ -11,13 +11,13 @@ Turning a switch on shows what it risks and asks you to confirm with **I underst
 
 ## Public links
 
-**Public links for web pages and APIs** adds **Make a public link** to each forwarded port of a running runtime that serves a web page (`web`), an OpenAI-compatible API (`openai`) or ComfyUI (`comfyui`). Plain TCP ports can't be made public.
+**Public links for web pages and APIs** allows two ways to connect a runtime. An explicit direct link exposes the original service. **API / reverse proxy → Enable protected API** gives each declared HTTP port a separate key. Publish the gateway with a second confirmation. Native `api` ports require the gateway. Plain TCP ports stay local. Read the [API guide](model-api.md#english) before sharing, especially for generic HTTP services and streaming.
 
 - Each click asks first. Anyone who gets the link can reach the port from anywhere, the traffic takes extra bandwidth, and Colab may end the runtime, at once on the free tier, or restrict the account.
 - The link runs through a [Cloudflare quick tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/), which needs no Cloudflare account. On the runtime, Colaunch downloads the latest `cloudflared-linux-amd64` from [cloudflare/cloudflared](https://github.com/cloudflare/cloudflared/releases) and checks it against the SHA-256 that GitHub's release API gives for the asset (its `digest`). If there's no digest, or the file doesn't match, it refuses to run it. It then runs `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:<port>` in the background and reads the `https://….trycloudflare.com` address from its log. cloudflared has 60 seconds from starting to print one.
-- **llama.cpp's API** can only be made public if you set an **API key** when you deployed it. Without one, anyone could use it: set a key in the deploy form and deploy again.
+- **Direct sharing of llama.cpp** requires an API key at deployment. To use a new key on a running service, open the protected gateway. This also works with Ollama and other APIs without built-in authentication. Cloudflare [Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/#limitations) do not support Server-Sent Events. Turn off streaming or use a named tunnel.
 - While a link is open, the runtime's card has a red border and a **Public** badge, and the link shows **Public on the internet** next to it.
-- Traffic through the public link doesn't count as activity for the idle timeout. A runtime used only through its public link stops once it's idle for that long.
+- Authorized gateway traffic updates the runtime idle timer. Failed authentication and gateway health probes do not extend it. Direct links have no such activity tracking.
 - The link is shown in the app and written to the runtime's log only. Colaunch doesn't put it in notifications, `settings.json` or `state.json`.
 
 **Close it:** click **Close public link**. Links also close when the runtime stops or is given back, and when you turn the setting off. They aren't kept across restarts: when Colaunch reconnects to a runtime after it restarts, it closes any tunnels still running there. Make a new link if you need one.
@@ -49,7 +49,7 @@ There are two ways to set it up:
 - Tokens are kept in the system's keychain. On the runtime, the tunnel token goes in a file only Colaunch reads, which cloudflared reads it from; it's never on a command line, and the file is deleted when the link closes.
 - llama.cpp's API still needs an API key before it can be published.
 - **Disconnect** stops the tunnel on the runtime; it also stops when the runtime does. The tunnel and the DNS record stay on Cloudflare, so the same address works the next time. **Delete on Cloudflare** in the configuration removes the tunnel, its DNS record and its Access app.
-- Everything said above about public links applies: Colab may end the runtime or restrict the account, and the traffic doesn't count as activity for the idle timeout.
+- The same account risks and idle-timeout behavior apply to named tunnels. Only traffic through the authenticated gateway updates the idle timer for these public requests.
 
 ## Aggressive grabbing
 

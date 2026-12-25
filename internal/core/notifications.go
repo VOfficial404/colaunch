@@ -264,7 +264,7 @@ func (m *Manager) runtimeNotices(s *Session) agent.Notices {
 		}
 		r, err := notify.Render(ch, msg)
 		if err != nil {
-			log.Printf("notify: %s for the runtime: %v", ch.Name, err)
+			log.Print(i18n.T("notice.invalid_runtime"))
 			continue
 		}
 		n.Requests = append(n.Requests, agent.Notice{Method: r.Method, URL: r.URL, Headers: r.Header, Body: r.Body})
@@ -275,6 +275,17 @@ func (m *Manager) runtimeNotices(s *Session) agent.Notices {
 // applyNotices gives the session's runtime the notices to send as it
 // stops; a failure only goes to the log.
 func (m *Manager) applyNotices(ctx context.Context, s *Session, sh colab.Transport) {
+	sync := &s.notices
+	sync.mu.Lock()
+	defer sync.mu.Unlock()
+	revision := sync.wanted.Load()
+	if !colab.Alive(sh) || ctx.Err() != nil {
+		m.noticeFailure(s)
+		return
+	}
+	if sync.shell == sh && sync.sent == revision {
+		return
+	}
 	var n agent.Notices
 	done := make(chan struct{})
 	m.peek(func() {
@@ -287,29 +298,12 @@ func (m *Manager) applyNotices(ctx context.Context, s *Session, sh colab.Transpo
 		return
 	}
 	if err := agent.SetNotices(ctx, sh, n); err != nil {
-		m.logf(s, "✗ notices: %s", errText(err))
+		m.noticeFailure(s)
 		return
 	}
+	sync.shell, sync.sent, sync.warned = sh, revision, false
 	if len(n.Requests) > 0 {
-		m.logf(s, "The runtime sends %d notice(s) when its watchdog stops it.", len(n.Requests))
-	}
-}
-
-// pushNotices gives the running sessions' runtimes the notices as the
-// settings are now. Main thread.
-func (m *Manager) pushNotices() {
-	for _, s := range m.Sessions {
-		a := m.Account(s.Account)
-		if s.Phase != PhaseRunning || a == nil {
-			continue
-		}
-		go func() {
-			ctx, cancel := context.WithTimeout(m.ctx, time.Minute)
-			defer cancel()
-			if sh, err := m.shellOf(ctx, s, a); err == nil {
-				m.applyNotices(ctx, s, sh)
-			}
-		}()
+		m.logf(s, "%s", i18n.F("notice.synced", len(n.Requests)))
 	}
 }
 
@@ -343,12 +337,12 @@ func (m *Manager) redact(s string) string {
 func (m *Manager) secretValues() []string {
 	out := []string{m.HFToken(), m.Settings.OAuth.Secret}
 	for plugin, values := range m.Settings.Deploy.Values {
-		for _, k := range passwordFields(plugin) {
+		for _, k := range m.rememberFields(plugin) {
 			out = append(out, values[k])
 		}
 	}
 	for _, s := range m.Sessions {
-		for _, k := range passwordFields(s.Plugin) {
+		for _, k := range m.rememberFields(s.Plugin, s.secretFields...) {
 			out = append(out, s.Values[k])
 		}
 		if s.Result != nil {

@@ -73,6 +73,9 @@ func (m *Manager) grab(ctx context.Context, s *Session, machine Machine, vramTri
 			if err == nil {
 				return grabbed{spec: spec, tries: attempt, waited: time.Since(start)}, nil
 			}
+			if errors.Is(err, errReleasePending) {
+				return grabbed{}, err
+			}
 			if ctx.Err() != nil {
 				return grabbed{}, ctx.Err()
 			}

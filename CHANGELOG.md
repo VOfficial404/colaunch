@@ -2,6 +2,14 @@
 
 The release workflow takes a version's notes from its section here.
 
+## [0.1.20]
+
+- Open **API / reverse proxy** on a runtime or port to copy the correct local endpoint or enable a protected, per-port gateway on the runtime. Publish separately through a Quick Tunnel or a named Cloudflare Tunnel. The gateway also works when the local relay is down.
+- Use OpenAI-compatible clients with llama.cpp or Ollama, native ComfyUI workflows with image and video models, or declare a custom `api` base path. Keep upstream credentials separate from the gateway key. Quick Tunnels require non-streaming requests for APIs that use SSE.
+- Wait for an actual HTTP response before offering a local model endpoint. Report failed probes and allow retries without switching an ongoing chat to another port.
+- Keep track of runtimes when a deletion fails or the owner signs out. Stop requesting replacement GPUs until release is confirmed. Check the balance before starting a deployment with a spending cap.
+- Protect password fields when task definitions disappear. Retry remote notification changes after disconnections and validate manually installed tasks using the same rules as imports.
+
 ## [0.1.19]
 
 - Forward ComfyUI, web and OpenAI-compatible ports through a dedicated Jupyter kernel at the original Colab runtime address. Verify ComfyUI through the local port before making it available.

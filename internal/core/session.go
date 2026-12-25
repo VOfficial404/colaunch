@@ -16,6 +16,7 @@ import (
 
 	"colaunch/internal/agent"
 	"colaunch/internal/colab"
+	"colaunch/internal/i18n"
 	"colaunch/internal/plugins"
 	"colaunch/internal/tunnel"
 
@@ -42,6 +43,10 @@ const (
 // Session is a runtime Colaunch assigned, and the plugin on it.
 type Session struct {
 	sessionRecord
+	secretFields []string
+	secretUnread bool
+	savedSecret  sessionSecret
+	notices      noticeSync
 
 	// What the view shows; changed on the main thread only.
 	Phase       string
@@ -66,17 +71,23 @@ type Session struct {
 	Public map[int]*PublicLink
 	// Domains are the ports served on the user's own hostnames, by remote
 	// port; never saved.
-	Domains map[int]*DomainLink
+	Domains        map[int]*DomainLink
+	apis           map[int]*ModelAPI
+	sharingBlocked bool
 
-	// sentWD is the watchdog the runtime was last given, nil for none
-	// known; main thread.
-	sentWD *agent.Watchdog
-	// announceComfy waits for the first verified local ComfyUI forward.
-	announceComfy      bool
+	waitingForAccount bool
+
+	// Main thread. sentWD includes pending writes for deduplication.
+	sentWD     *agent.Watchdog
+	budgetWarn bool
+	watchdogMu sync.Mutex // serialize remote writes across quota and guard changes
+	// Announce once the primary HTTP service has answered through loopback.
+	announceHTTP       plugins.PortKind
 	rebuildingForwards bool
 
 	// What goroutines use, behind mu.
-	mu sync.Mutex
+	assignMu sync.Mutex // Stop waits for an in-flight assignment to publish its ID.
+	mu       sync.Mutex
 	// rid is RuntimeID for goroutines: the main thread's may lag behind.
 	rid    string
 	conn   *colab.Connection
@@ -132,7 +143,10 @@ type LogLine struct {
 	Text string
 }
 
-func (s *Session) init() { s.rid = s.RuntimeID }
+func (s *Session) init() {
+	s.rid = s.RuntimeID
+	s.Err = s.releaseWarning()
+}
 
 // Ended reports whether the session's runtime is gone.
 func (s *Session) Ended() bool {
@@ -161,8 +175,12 @@ func (s *Session) Uptime() time.Duration {
 // this machine, "" for none.
 func (s *Session) OpenAI() string {
 	for _, f := range s.Forwards {
-		if f.Port.Kind == plugins.PortOpenAI && f.f != nil {
-			return "http://" + f.f.Local + "/v1"
+		if f.Port.Kind == plugins.PortOpenAI {
+			// Keep a conversation on its original backend across reconnects.
+			if addr := f.Address(); addr != "" {
+				return f.Port.APIBase("http://" + addr)
+			}
+			return ""
 		}
 	}
 	return ""
@@ -281,10 +299,11 @@ func (m *Manager) Launch(form DeployForm) (*Session, error) {
 			Guards:  form.Guards,
 			Created: time.Now(),
 		},
-		Phase: PhaseValidating,
+		Phase:        PhaseValidating,
+		secretFields: m.rememberFields(p.ID()),
 	}
-	if a.Quota != nil {
-		s.StartBalance = a.Quota.Balance
+	if err := s.captureBalance(a, s.Created); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
 	s.cancel = cancel
@@ -304,13 +323,11 @@ func (m *Manager) fail(s *Session, a *Account, err error) {
 	m.logf(s, "✗ %s", errText(err))
 	id := s.runtimeID()
 	keep := m.Settings.KeepFailed && id != ""
-	if id != "" && !keep {
-		m.logf(s, "Giving the runtime back, so that it costs nothing more.")
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		if derr := a.Client.DeleteRuntime(ctx, id); derr != nil {
-			m.logf(s, "✗ %s", errText(derr))
-		}
-		cancel()
+	var releaseErr error
+	if errors.Is(err, errReleasePending) {
+		releaseErr = err // The attempt already issued DELETE.
+	} else if id != "" && !keep {
+		releaseErr = deleteRuntime(a, s.Account, id)
 	}
 	if !s.closeGeneration(gen) {
 		return
@@ -319,10 +336,17 @@ func (m *Manager) fail(s *Session, a *Account, err error) {
 		if !s.currentGeneration(gen+1) || s.Ended() || s.Phase == PhaseStopping {
 			return
 		}
+		if releaseErr != nil {
+			m.releaseFailed(s, id, releaseErr, false)
+			m.alertFailed(s, errors.New(s.Err))
+			return
+		}
 		s.Err = errText(err)
 		m.alertFailed(s, err)
 		if keep {
+			s.RuntimeID = id
 			s.Phase = PhaseRunning
+			m.saveState()
 			m.Notify("error", s.Title(), s.Err)
 			return
 		}
@@ -366,16 +390,23 @@ func (m *Manager) launch(ctx context.Context, s *Session, a *Account, p plugins.
 	var sh colab.Transport
 	var st *agent.Status
 	try := func(spec colab.Spec) error {
+		if err := m.checkAssignmentBudget(ctx, s, a); err != nil {
+			return err
+		}
+		s.assignMu.Lock()
+		if ctx.Err() != nil || !s.currentGeneration(gen) {
+			s.assignMu.Unlock()
+			return context.Canceled
+		}
 		rt, err := a.Client.CreateRuntime(ctx, spec)
 		if err != nil {
+			s.assignMu.Unlock()
 			return err
 		}
 		id := rt.ID()
-		release := func() {
-			dctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-			if err := a.Client.DeleteRuntime(dctx, id); err != nil {
-				m.logf(s, "✗ %s", errText(err))
+		release := func() error {
+			if err := deleteRuntime(a, s.Account, id); err != nil {
+				return err
 			}
 			var kernel *kernelForwards
 			s.mu.Lock()
@@ -391,11 +422,19 @@ func (m *Manager) launch(ctx context.Context, s *Session, a *Account, p plugins.
 					m.saveState()
 				}
 			})
+			return nil
 		}
 		s.mu.Lock()
 		if s.gen != gen || ctx.Err() != nil {
+			stopping := s.stopping
+			s.rid = id
 			s.mu.Unlock()
-			release()
+			s.assignMu.Unlock()
+			if !stopping {
+				if err := release(); err != nil {
+					return err
+				}
+			}
 			return context.Canceled
 		}
 		var kernel *kernelForwards
@@ -404,6 +443,7 @@ func (m *Manager) launch(ctx context.Context, s *Session, a *Account, p plugins.
 		}
 		s.rid, s.conn = id, rt.Connection
 		s.mu.Unlock()
+		s.assignMu.Unlock()
 		kernel.close()
 		m.Post(func() {
 			if s.currentGeneration(gen) {
@@ -418,7 +458,9 @@ func (m *Manager) launch(ctx context.Context, s *Session, a *Account, p plugins.
 			return context.Canceled // Stop owns the assigned runtime.
 		}
 		if err != nil {
-			release()
+			if releaseErr := release(); releaseErr != nil {
+				return releaseErr
+			}
 			var upgrade *colab.SSHError
 			if proxyUnauthorized(err) || (errors.As(err, &upgrade) && upgrade.Status == http.StatusTooManyRequests) {
 				return err
@@ -433,7 +475,9 @@ func (m *Manager) launch(ctx context.Context, s *Session, a *Account, p plugins.
 		m.logf(s, "Machine: %s, %d CPUs, RAM %s, disk free %s.", orNone(gpuName, fmtGB(vram)), st2.CPUs, fmtGB(st2.Memory.Total>>20), fmtGB(st2.Disk.Free>>20))
 		if minVRAM > 0 && vram < minVRAM {
 			sh2.Close()
-			release()
+			if releaseErr := release(); releaseErr != nil {
+				return releaseErr
+			}
 			return fmt.Errorf("%w: got %s, want %s", errTooLittleVRAM, fmtGB(vram), fmtGB(minVRAM))
 		}
 		m.Post(func() {
@@ -450,12 +494,7 @@ func (m *Manager) launch(ctx context.Context, s *Session, a *Account, p plugins.
 		m.fail(s, a, err)
 		return
 	}
-	m.Post(func() {
-		if a.Quota != nil {
-			s.StartBalance = a.Quota.Balance
-		}
-		m.saveState()
-	})
+	// Keep the pre-assignment balance across all paid attempts.
 	if got.tries > 1 {
 		m.logf(s, "Got %s after %d tries in %s.", got.spec, got.tries, got.waited.Round(time.Second))
 		title, text := s.Title(), fmt.Sprintf("%s · %d × · %s", got.spec, got.tries, got.waited.Round(time.Second))
@@ -506,13 +545,10 @@ func (m *Manager) launch(ctx context.Context, s *Session, a *Account, p plugins.
 		m.failDeploy(ctx, s, a, err)
 		return
 	}
-	comfy := false
-	for _, p := range res.Ports {
-		comfy = comfy || p.Kind == plugins.PortComfy
-	}
+	primary := primaryHTTP(res.Ports)
 	m.Post(func() {
 		if s.currentGeneration(gen) {
-			s.Result, s.announceComfy = res, comfy
+			s.Result, s.announceHTTP = res, primary
 			m.saveState()
 		}
 	})
@@ -520,7 +556,12 @@ func (m *Manager) launch(ctx context.Context, s *Session, a *Account, p plugins.
 	m.phase(s, gen, PhaseForwarding)
 	m.forwardAll(s, a, gen, res.Ports, nil)
 	m.phase(s, gen, PhaseRunning)
-	if !comfy {
+	m.Post(func() {
+		if s.currentGeneration(gen) && s.Phase == PhaseRunning {
+			m.queueNotices(s)
+		}
+	})
+	if primary == "" {
 		m.Post(func() {
 			if s.currentGeneration(gen) {
 				m.logf(s, "✓ Ready.")
@@ -545,97 +586,112 @@ func watchdogFor(s *sessionRecord, q *colab.Quota, now time.Time) agent.Watchdog
 	if s.Guards.StopAfter > 0 {
 		w.StopAt = s.Created.Add(time.Duration(s.Guards.StopAfter * float64(time.Minute))).Unix()
 	}
-	if q != nil && q.RateHourly > 0 {
-		hours := math.Inf(1)
-		if s.Guards.SpendCap > 0 && s.StartBalance > 0 {
-			left := s.Guards.SpendCap - (s.StartBalance - q.Balance)
-			hours = math.Min(hours, left/q.RateHourly)
-		}
-		if s.Guards.BalanceFloor > 0 {
-			hours = math.Min(hours, (q.Balance-s.Guards.BalanceFloor)/q.RateHourly)
-		}
-		if !math.IsInf(hours, 1) {
-			hours = math.Max(hours, 0)
-			w.BudgetAt = now.Add(time.Duration(hours * float64(time.Hour))).Unix()
+	if validBalance(q) && q.RateHourly > 0 && !math.IsInf(q.RateHourly, 0) {
+		left, _ := s.remainingBudget(q)
+		if !math.IsInf(left, 1) {
+			// A delayed snapshot must not buy extra runtime.
+			at := q.FetchedAt
+			if at.IsZero() || at.After(now) {
+				at = now
+			}
+			deadline := at.Add(time.Duration(max(left, 0) / q.RateHourly * float64(time.Hour)))
+			w.BudgetAt = max(now.Unix(), deadline.Unix())
 		}
 	}
 	return w
 }
 
 func (m *Manager) applyWatchdog(ctx context.Context, s *Session, a *Account, sh colab.Transport) error {
+	s.watchdogMu.Lock()
+	defer s.watchdogMu.Unlock()
 	var w agent.Watchdog
-	var guarded bool
+	var stopped bool
 	done := make(chan struct{})
 	m.peek(func() {
-		w = watchdogFor(&s.sessionRecord, a.Quota, time.Now())
-		guarded = s.Guards.Any()
-		close(done)
+		defer close(done)
+		if current := m.Account(s.Account); current != nil {
+			a = current
+		}
+		now := time.Now()
+		q := a.budgetQuota(now)
+		stopped = s.Ended() || s.Phase == PhaseStopping || m.stopAtBudget(s, q)
+		if stopped {
+			return
+		}
+		w = watchdogFor(&s.sessionRecord, q, now)
+		if (s.Guards.SpendCap > 0 || s.Guards.BalanceFloor > 0) && w.BudgetAt == 0 {
+			m.warnBudget(s, "budget.local")
+		} else {
+			s.budgetWarn = false
+		}
+		s.sentWD = &w
 	})
 	select {
 	case <-done:
+		if stopped {
+			return context.Canceled
+		}
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 	if err := agent.SetWatchdog(ctx, sh, w); err != nil {
-		m.peek(func() { s.sentWD = nil })
+		m.peek(func() {
+			if s.sentWD == &w {
+				s.sentWD = nil
+			}
+		})
 		return err
 	}
-	m.peek(func() { s.sentWD = &w })
 	m.applyNotices(ctx, s, sh)
-	if !guarded {
-		return nil
-	}
 	var parts []string
 	if w.StopAt > 0 {
-		parts = append(parts, "stop at "+time.Unix(w.StopAt, 0).Format("15:04"))
+		parts = append(parts, i18n.F("budget.schedule", time.Unix(w.StopAt, 0).Format("15:04")))
 	}
 	if w.IdleMinutes > 0 {
-		parts = append(parts, fmt.Sprintf("idle %.0f min", w.IdleMinutes))
+		parts = append(parts, i18n.F("budget.idle", w.IdleMinutes))
 	}
 	if w.BudgetAt > 0 {
-		parts = append(parts, "budget until "+time.Unix(w.BudgetAt, 0).Format("01-02 15:04"))
+		parts = append(parts, i18n.F("budget.deadline", time.Unix(w.BudgetAt, 0).Format("01-02 15:04")))
 	}
-	m.logf(s, "Watchdog on the runtime: %s. It holds with the app closed.", strings.Join(parts, ", "))
+	if len(parts) > 0 {
+		m.logf(s, "%s", i18n.F("budget.remote", strings.Join(parts, ", ")))
+	}
 	return nil
 }
 
 // checkBalance stops the account's sessions whose spending limits it
 // passed. It runs on the main thread, after a quota came in.
 func (m *Manager) checkBalance(a *Account) {
-	q := a.Quota
+	if m.Account(a.Email) != a {
+		return // A refresh from before sign-in completed late.
+	}
+	now := time.Now()
+	q := a.budgetQuota(now)
 	for _, s := range m.Sessions {
-		if s.Account != a.Email || s.Phase != PhaseRunning {
+		if s.Account != a.Email || s.Ended() || s.Phase == PhaseStopping ||
+			(s.Guards.SpendCap <= 0 && s.Guards.BalanceFloor <= 0) {
 			continue
 		}
-		if s.Guards.SpendCap > 0 && s.StartBalance > 0 && s.StartBalance-q.Balance >= s.Guards.SpendCap {
-			m.Stop(s, "budget")
+		if m.stopAtBudget(s, q) {
 			continue
 		}
-		if s.Guards.BalanceFloor > 0 && q.Balance <= s.Guards.BalanceFloor && (q.Balance > 0 || s.StartBalance > 0) {
-			m.Stop(s, "floor")
+		switch s.Phase {
+		case PhaseRunning, PhaseGuarding, PhaseDeploying, PhaseForwarding, PhaseReattaching:
+		default:
 			continue
 		}
-		if s.Guards.SpendCap > 0 || s.Guards.BalanceFloor > 0 {
-			// The rate may have changed: tell the watchdog, unless all
-			// that moved is the budget's end, by less than a minute.
-			w := watchdogFor(&s.sessionRecord, q, time.Now())
-			if sameWatchdog(s.sentWD, w) {
-				continue
-			}
-			s.sentWD = &w
-			go func() {
-				ctx, cancel := context.WithTimeout(m.ctx, time.Minute)
-				defer cancel()
-				sh, err := m.shellOf(ctx, s, a)
-				if err != nil {
-					m.peek(func() { s.sentWD = nil })
-					return
-				}
-				if agent.SetWatchdog(ctx, sh, w) != nil {
-					m.peek(func() { s.sentWD = nil })
-				}
-			}()
+		w := watchdogFor(&s.sessionRecord, q, now)
+		if w.BudgetAt == 0 {
+			// Invalidate pending writes but leave the remote deadline in place.
+			s.sentWD = nil
+			m.warnBudget(s, "budget.local")
+			continue
 		}
+		if !s.budgetWarn && sameWatchdog(s.sentWD, w) {
+			continue
+		}
+		s.sentWD = &w
+		go m.syncBudget(s, &w)
 	}
 }
 
@@ -666,13 +722,12 @@ func (m *Manager) Stop(s *Session, reason string) {
 	}
 	s.stopping = true
 	s.gen++
-	gen, id := s.gen, s.rid
+	gen := s.gen
 	fwds, mux, dialing, kernel := s.fwds, s.mux, s.dialing, s.kernel
 	s.fwds, s.kernel = nil, nil
 	s.mu.Unlock()
 	s.Forwards, s.rebuildingForwards = nil, false
-	shares := s.dropPublicLinks()
-	domains := s.dropDomainLinks()
+	sharing := s.dropSharing()
 	go func() {
 		kernel.close()
 		if dialing != nil {
@@ -684,24 +739,27 @@ func (m *Manager) Stop(s *Session, reason string) {
 		for _, f := range fwds {
 			f.Close()
 		}
-		if a != nil && len(shares)+len(domains) > 0 {
+		closed := !sharing.needed()
+		if a != nil && !closed {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			if sh, err := m.shellOfGeneration(ctx, s, a, gen); err == nil {
-				for _, port := range shares {
-					stopShare(ctx, sh, port)
-				}
-				for _, config := range domains {
-					stopDomain(ctx, sh, config)
-				}
+				closed = sharing.stop(ctx, sh)
 			}
 			cancel()
 		}
+		s.assignMu.Lock()
+		id := s.runtimeID()
+		s.assignMu.Unlock()
 		s.closeGeneration(gen)
 		var err error
-		if id != "" && a != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			err = a.Client.DeleteRuntime(ctx, id)
-			cancel()
+		if id != "" {
+			m.Post(func() {
+				if s.Phase == PhaseStopping {
+					s.RuntimeID, s.StopPending = id, true
+					m.saveState()
+				}
+			})
+			err = deleteRuntime(a, s.Account, id)
 		}
 		m.Post(func() {
 			if err != nil {
@@ -709,14 +767,13 @@ func (m *Manager) Stop(s *Session, reason string) {
 				s.stopping = false
 				gen := s.gen
 				s.mu.Unlock()
-				s.RuntimeID = id
-				s.Phase, s.StopReason = PhaseRunning, ""
-				s.Err = errText(err)
-				m.saveState()
-				m.Notify("error", s.Title(), s.Err)
-				m.restoreForwards(s, a, gen)
+				m.releaseFailed(s, id, err, !closed)
+				if owner := m.Account(s.Account); owner != nil {
+					m.restoreForwards(s, owner, gen)
+				}
 				return
 			}
+			s.StopPending, s.Err = false, ""
 			s.Phase = PhaseStopped
 			s.StoppedAt = time.Now()
 			m.saveState()
@@ -879,6 +936,7 @@ func (m *Manager) watch(s *Session, a *Account) {
 	var st *agent.Status
 	if err == nil {
 		st, err = agent.GetStatus(ctx, sh)
+		m.applyNotices(ctx, s, sh)
 	}
 	if err != nil {
 		s.mu.Lock()
@@ -893,7 +951,10 @@ func (m *Manager) watch(s *Session, a *Account) {
 			return
 		}
 		if err == nil {
-			s.Status, s.Err = st, ""
+			s.Status = st
+			if !s.sharingBlocked {
+				s.Err = s.releaseWarning()
+			}
 		}
 		m.restoreForwards(s, a, gen)
 	})
@@ -914,12 +975,12 @@ func (m *Manager) gone(s *Session, gen int) {
 		s.gen++
 		closingGen := s.gen
 		s.mu.Unlock()
+		s.StopPending, s.Err = false, ""
 		s.Phase = PhaseStopped
 		go s.closeGeneration(closingGen)
 		s.StoppedAt = time.Now()
 		s.StopReason = "gone"
-		s.dropPublicLinks()
-		s.dropDomainLinks()
+		s.dropSharing()
 		byRuntime := false
 		if st := s.Status; st != nil && st.Stopped != nil {
 			s.StopReason = st.Stopped.Reason
@@ -940,8 +1001,23 @@ func (m *Manager) reattach(s *Session, a *Account) {
 		return
 	}
 	id := s.runtimeID()
-	if a == nil || id == "" {
+	if id == "" {
 		m.gone(s, gen)
+		return
+	}
+	if a == nil || a.Client == nil || s.Account == "" || a.Email != s.Account {
+		m.Post(func() {
+			if !s.currentGeneration(gen) || s.Phase != PhaseReattaching {
+				return
+			}
+			if owner := m.Account(s.Account); s.Account != "" && owner != nil && owner.Client != nil {
+				go m.reattach(s, owner) // Login raced this callback.
+				return
+			}
+			s.RuntimeID, s.waitingForAccount = id, true
+			s.Phase, s.Err = PhaseRunning, s.releaseWarning()
+			m.saveState()
+		})
 		return
 	}
 	ctx, cancel := context.WithTimeout(m.ctx, 2*time.Minute)
@@ -954,7 +1030,8 @@ func (m *Manager) reattach(s *Session, a *Account) {
 	if err != nil {
 		m.Post(func() {
 			if s.currentGeneration(gen) && s.Phase == PhaseReattaching {
-				s.Phase, s.Err = PhaseRunning, errText(err)
+				s.Phase, s.Err = PhaseRunning, strings.TrimSpace(s.releaseWarning()+" "+errText(err))
+				s.blockSharing()
 			}
 		})
 		return
@@ -977,34 +1054,41 @@ func (m *Manager) reattach(s *Session, a *Account) {
 	if err != nil {
 		m.Post(func() {
 			if s.currentGeneration(gen) && s.Phase == PhaseReattaching {
-				s.Phase, s.Err = PhaseRunning, errText(err)
+				s.Phase, s.Err = PhaseRunning, strings.TrimSpace(s.releaseWarning()+" "+errText(err))
+				s.blockSharing()
 			}
 		})
 		return
 	}
-	// Public links and domains aren't kept: close those the app had
-	// before it restarted, which it no longer shows.
-	for _, id := range leftShares(st) {
-		if err := agent.StopPlugin(ctx, sh, id); err == nil {
-			m.logf(s, "Closed a public link left from before the restart (%s).", id)
-		}
-	}
+	// Close old tunnels before releasing the gateway listeners they targeted.
+	closed := cleanupRestoredSharing(ctx, sh, st)
 	m.Post(func() {
 		if !s.currentGeneration(gen) || s.Phase != PhaseReattaching {
 			return
 		}
-		s.Status, s.Err, s.Phase = st, "", PhaseRunning
+		s.Status, s.Err, s.Phase = st, s.releaseWarning(), PhaseRunning
+		if closed {
+			s.sharingBlocked = false
+		} else {
+			s.blockSharing()
+		}
 		m.restoreForwards(s, a, gen)
+		m.queueNotices(s)
 		m.logf(s, "Reconnected to runtime %s.", id)
 	})
 }
 
 // UpdateGuards changes a running session's limits, on the runtime too.
 func (m *Manager) UpdateGuards(s *Session, g Guards) {
+	a := m.Account(s.Account)
+	q := a.budgetQuota(time.Now())
+	if g.SpendCap > 0 && s.Guards.SpendCap <= 0 && (!s.hasBaseline() || q == nil) {
+		m.Notify("error", s.Title(), i18n.T("budget.unchanged"))
+		return
+	}
 	s.Guards = g
 	m.saveState()
-	a := m.Account(s.Account)
-	if a == nil {
+	if a == nil || m.stopAtBudget(s, q) {
 		return
 	}
 	go func() {

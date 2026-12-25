@@ -34,7 +34,7 @@ A task has:
 | Suggested hardware | CPU, GPU, TPU, or any |
 | Hugging Face token | whether the script gets the token of the settings, as `HF_TOKEN` |
 | Form fields | key (lower-case letters, digits, `_`), label, type (`text`, `password`, `number`, `select` with options, `switch`), default, required, under Advanced |
-| Ports | name, port on the runtime, port on this computer, type (`web`, `openai`, `tcp`), path |
+| Ports | name, port on the runtime, port on this computer, type (`web`, `openai`, `api`, `tcp`), path |
 | Ready check | a bash command that succeeds once the task serves; empty waits for the first port |
 | Timeout | minutes to wait for the ready check, 30 by default |
 | Script | the bash script that runs on the runtime |
@@ -88,8 +88,7 @@ You can write these by hand and click **Reload tasks**. `plugin.json`:
 | `model_field` | | the key of the field whose value is that model name, as the model to pull |
 | `hf_token` | `false` | `true` gives the script the Hugging Face token as `HF_TOKEN`; tasks don't get it otherwise |
 
-A port of kind `openai` serves an OpenAI-compatible API under `/v1`: the
-in-app chat talks to it.
+A port of kind `openai` serves an OpenAI-compatible API under `/v1`. The in-app chat uses the first such port. Use `api` for native HTTP inference endpoints. Its `path` is both the client base path and the subtree available through the protected gateway. Optional `bearer_field` names a `password` field with no default. It supplies the upstream Bearer key for that port. The gateway issues a separate client key. Keep passwords out of `model_field`. IDs starting with `gw-`, `domain-` and `share-` are reserved for runtime services. [Configuration examples](model-api.md#english)
 
 ### The script
 
@@ -206,7 +205,7 @@ Built-in tasks implement `plugins.Plugin` and call `plugins.Register` in an
 
 名称和描述（简体、繁体、英文，至少一种）、ID（根据名称自动生成，可修改，不能与内置任务重复）、建议硬件、是否需要
 Hugging Face 令牌、表单字段（键名、标签、类型 text/password/number/select/switch、默认值、选项、必填、高级）、
-端口（名称、运行时端口、本机端口、类型 web/openai/tcp、路径）、就绪检查命令、超时和脚本。**保存**即写入插件文件夹并重新加载。
+端口（名称、运行时端口、本机端口、类型 web/openai/api/tcp、路径）、就绪检查命令、超时和脚本。**保存**即写入插件文件夹并重新加载。
 
 插件文件夹里每个任务是一个文件夹（`plugin.json`、`run.sh`，可选 `README.md` 和记录作者与来源的 `task.json`），
 也可以手写后点**重新加载任务**。字段和环境变量见英文部分的表格，要点：
@@ -217,7 +216,9 @@ Hugging Face 令牌、表单字段（键名、标签、类型 text/password/numb
 - 端口范围 1–65535，不能用 8080（Colab 自己的 Jupyter）；服务监听 `127.0.0.1`；
 - 下载、安装期间定期 `touch "$COLAUNCH_BUSY"`，闲置看门狗就不会误停运行时；
 - 输出 `@@PHASE 名称@@` 显示当前阶段；最后用 `exec` 启动服务；
-- `openai` 类型端口需在 `/v1` 提供 OpenAI 兼容 API；`model_field` 指定哪个字段的值作为应用内聊天发送的模型名；
+- `openai` 端口在 `/v1` 提供 OpenAI 兼容接口。应用内聊天选用首个此类端口。`model_field` 指向模型名字段，不能选密码字段。
+- `api` 对应原生 HTTP 接口，`path` 指定基础路径和允许访问的子路径。`api` 和 `openai` 可选 `bearer_field`，指向没有默认值的 `password` 字段。上游服务使用该字段的值。公网客户端使用独立的网关密钥。[配置示例](model-api.md)
+- 任务 ID 的 `gw-`、`share-` 和 `domain-` 前缀保留给网关和隧道。
 - `password` 字段的值存在系统钥匙串里，不写进 `settings.json`。
 
 ### 任务包与分享码

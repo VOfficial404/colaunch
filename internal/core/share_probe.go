@@ -28,6 +28,9 @@ var publicShareHTTP = &http.Client{
 }
 
 func shareProbePath(port plugins.Port) string {
+	if port.Kind == PortGateway {
+		return gatewayHealth
+	}
 	if port.Kind == plugins.PortComfy {
 		return "/system_stats"
 	}
@@ -67,6 +70,11 @@ func probePublicShare(ctx context.Context, client *http.Client, base, path strin
 	switch {
 	case strings.EqualFold(resp.Header.Get("Cf-Mitigated"), "challenge"):
 		return status, errors.New(i18n.F("share.edge_challenge", status))
+	case kind == PortGateway:
+		scheme, _, _ := strings.Cut(strings.TrimSpace(resp.Header.Get("WWW-Authenticate")), " ")
+		if path != gatewayHealth || status != http.StatusUnauthorized || resp.Header.Get("X-Colaunch-Gateway") != "1" || !strings.EqualFold(scheme, "Bearer") {
+			return status, errors.New(i18n.F("gateway.unverified", status))
+		}
 	case status < 200 || status >= 400 || (kind == plugins.PortComfy && status >= 300):
 		return status, errors.New(i18n.F("share.http_unconfirmed", status))
 	case kind == plugins.PortComfy:

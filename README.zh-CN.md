@@ -60,7 +60,9 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model": "Qwen3-8B", "messages": [{"role": "user", "content": "你好！"}]}'
 ```
 
-任何 OpenAI 客户端都能用：把 Base URL 设为 `http://127.0.0.1:8080/v1` 即可。
+在「运行时」或「端口」展开 **API / 反代**，复制实际的 Base URL 和模型名。端口被占用时，Colaunch 会换用空闲端口。
+
+要从另一台设备调用，可在「设置 → 高风险功能」开启「允许生成公网分享链接」。选择模型端口，点击「启用受保护的 API」，再确认生成公网链接或发布到自己的域名。网关和隧道都在 Colab 上运行，本机转发失败也可单独使用。每个端口有独立的网关密钥。llama.cpp 和 Ollama 提供 OpenAI 兼容接口，ComfyUI 保留原生工作流，自定义任务可指定 HTTP API 路径。[反代配置与调用示例](docs/model-api.md)
 
 要生成图片或视频，在「部署」页选择「生图与生视频（ComfyUI）」，填入扩散 GGUF 仓库，例如 `abenzerps/Qwen-Image-2.1-Turbo-Quantized`。运行时就绪后，点「去创作」，或点 ComfyUI 地址旁的「打开」。免费托管运行时如果主要通过网页界面生成内容，可能会被 Colab 终止。所有 Colab 托管运行时均禁止深度伪造。[部署、工作流和显存参考](docs/comfyui.md#部署模型)
 
@@ -81,19 +83,15 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ## 原理
 
 ```
- 你的电脑 / 手机                                  Colab 运行时
-┌──────────────────────────┐   HTTPS/WSS    ┌────────────────────────────────┐
-│ Colaunch                 │ ─────────────▶ │ Colab 代理                     │
-│  ├ Colab API：分配、     │                │  └ /colab/tty（终端）          │
-│  │   释放、查余额        │                │      ├ agent.py mux ◀──┐       │
-│  ├ 127.0.0.1:8080 ◀──────┼──── 隧道 ──────┼──────┘   llama-server :8765    │
-│  └ 应用内聊天            │                │      └ agent.py watchdog       │
-└──────────────────────────┘                └────────────────────────────────┘
+本机应用 → 127.0.0.1 → Jupyter 内核转发 ──────────┐
+                                                ├→ Colab 上的模型服务
+外部客户端 → Cloudflare 隧道 → 运行时 API 网关 ───┘
+               可选             验证访问密钥
 ```
 
 - Colaunch 使用的是 Google 官方 [Colab VS Code 扩展](https://github.com/googlecolab/colab-vscode) 同款接口：分配、释放运行时，读取账号的计算单元。
-- 它通过 Colab 的终端在运行时上放一个小 agent（`internal/agent/agent.py`，只依赖 Python 标准库）。agent 把 TCP 连接复用在终端里传输，所以端口能接到 `127.0.0.1`，不需要任何公网暴露。
-- agent 的**看门狗**会在设定的时间、闲置超时、以及按当前消耗速度算出预算用尽时，像 `google.colab.runtime.unassign()` 那样让 Colab 回收运行时。它跑在运行时上，所以应用关了、电脑睡了、手机关机了都照样生效。
+- 本机网页与 API 通过独立的 Jupyter 内核转发。部署命令和普通 TCP 端口使用 SSH，旧运行时可回退至终端。公网分享默认关闭。
+- 运行时上的**看门狗**按已下发的定时、闲置规则或预计预算耗尽时间申请释放。预算预测需要可用费率，余额变化也可能来自同账号的其他任务。请留意应用中的保护状态和释放失败提示。
 - llama 插件优先下载[本仓库预编译](.github/workflows/llama-cuda.yml)的 CUDA 版 llama.cpp（不能用时自动现场编译），再下载 GGUF 文件，用 `llama-server` 提供服务。
 
 详见 [docs/architecture.md](docs/architecture.md)。

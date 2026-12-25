@@ -13,6 +13,7 @@ import (
 	"colaunch/internal/chat"
 	"colaunch/internal/core"
 	"colaunch/internal/i18n"
+	"colaunch/internal/plugins"
 )
 
 type chatState struct {
@@ -214,7 +215,13 @@ func (a *App) send(s *core.Session, cv *conversation) {
 	cv.cancel = cancel
 	base, model, key, temp := s.OpenAI(), "", "", ch.temp
 	if s.Result != nil {
-		model, key = s.Result.Model, s.Result.APIKey
+		model = s.Result.Model
+		for _, f := range s.Forwards {
+			if f.Port.Kind == plugins.PortOpenAI {
+				key = s.SourceKey(f.Port.Remote)
+				break
+			}
+		}
 	}
 	go func() {
 		// The reply grows in builders, which the window reads at most

@@ -82,7 +82,9 @@ func TestDeployFailureRecoversLogBeforeRelease(t *testing.T) {
 			// Drain posted work on this thread, including the batched log update.
 			posts := make(chan func(), 8)
 			m.Post = func(fn func()) { posts <- fn }
-			m.failDeploy(ctx, s, &Account{Client: client}, tc.err)
+			a := acct("owner@example.com")
+			a.Client, s.Account = client, a.Email
+			m.failDeploy(ctx, s, a, tc.err)
 			m.flushLogs()
 			for len(posts) > 0 {
 				(<-posts)()

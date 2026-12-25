@@ -155,6 +155,30 @@ through HTTPS independently of local port forwarding. For ComfyUI it checks
 `/system_stats`. If the check fails, the app shows the failure and lets the
 user check the same address again or close the link.
 
+### Protected model APIs
+
+`plugins.Port.APIBase` derives client URLs from each port's protocol and actual
+origin. The in-app chat stays on the first declared OpenAI-compatible port.
+Local HTTP checks gate the displayed address and the first ready notification.
+An HTTP response confirms transport, including a server asking for authentication.
+ComfyUI also requires valid system statistics.
+
+The opt-in gateway has a separate lifetime from listeners on the user's device.
+`core.StartModelAPI` resolves a declared HTTP port and creates an in-memory key.
+`agent.OpenAPIGateway` delivers private configuration to `gateway.py`, which
+removes the file, binds a fresh loopback port and reports it with a launch nonce.
+The gateway authenticates each request, checks its route and rebuilds headers
+for a fixed local destination. Only an explicitly bound source key can reach it.
+The user must confirm a second action to connect `cloudflared` to this listener.
+The unauthenticated Quick Tunnel probe expects the gateway's 401 challenge
+and marker. A client can verify the backend with a separate authenticated call.
+
+Quick and named tunnels share the publication policy. A direct link and a
+protected gateway for its source are mutually exclusive. Shutdown closes the
+tunnels before releasing the gateway listener. Reattachment checks for stale
+processes and blocks new sharing if cleanup cannot be confirmed. See the
+[API guide](model-api.md#english) for client protocols and limits.
+
 ## State
 
 `settings.json` and `state.json` (accounts, and sessions with their

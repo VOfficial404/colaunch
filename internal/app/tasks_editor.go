@@ -13,7 +13,7 @@ import (
 var (
 	editVariants   = []string{"", "VARIANT_CPU", "VARIANT_GPU", "VARIANT_TPU"}
 	editFieldKinds = []plugins.FieldKind{plugins.FieldText, plugins.FieldPassword, plugins.FieldNumber, plugins.FieldSelect, plugins.FieldSwitch}
-	editPortKinds  = []plugins.PortKind{plugins.PortWeb, plugins.PortOpenAI, plugins.PortTCP}
+	editPortKinds  = []plugins.PortKind{plugins.PortWeb, plugins.PortOpenAI, plugins.PortAPI, plugins.PortTCP}
 )
 
 // newTaskScript is the script a new task starts with.
@@ -63,10 +63,10 @@ type editField struct {
 }
 
 type editPort struct {
-	n             int
-	name, path    string
-	remote, local float64
-	kind          int
+	n                       int
+	name, path, bearerField string
+	remote, local           float64
+	kind                    int
 }
 
 func indexOf[T comparable](list []T, v T) int {
@@ -119,7 +119,7 @@ func newTaskEditor(sp *plugins.ScriptPlugin, copy bool) *taskEditor {
 	}
 	for _, p := range m.Ports {
 		e.next++
-		e.ports = append(e.ports, &editPort{n: e.next, name: p.Name, path: p.Path, remote: float64(p.Remote), local: float64(p.Local), kind: indexOf(editPortKinds, p.Kind)})
+		e.ports = append(e.ports, &editPort{n: e.next, name: p.Name, path: p.Path, bearerField: p.BearerField, remote: float64(p.Remote), local: float64(p.Local), kind: indexOf(editPortKinds, p.Kind)})
 	}
 	e.ready, e.timeout, e.script = m.Ready, m.Timeout, sp.Script()
 	e.model, e.modelField, e.author, e.readme = m.Model, m.ModelField, sp.Meta.Author, sp.Readme
@@ -176,10 +176,14 @@ func (e *taskEditor) manifest() plugins.Manifest {
 		}
 	}
 	for _, p := range e.ports {
-		m.Ports = append(m.Ports, plugins.Port{
+		port := plugins.Port{
 			Name: strings.TrimSpace(p.name), Remote: int(p.remote), Local: int(p.local),
 			Kind: editPortKinds[p.kind], Path: strings.TrimSpace(p.path),
-		})
+		}
+		if port.Kind == plugins.PortAPI || port.Kind == plugins.PortOpenAI {
+			port.BearerField = p.bearerField
+		}
+		m.Ports = append(m.Ports, port)
 	}
 	return m
 }
@@ -282,7 +286,10 @@ func (a *App) taskEditorPage(c *ui.Context) {
 
 		section(c, i18n.T("tasks.ports"), func() {
 			ui.Text(c, i18n.T("tasks.ports_help")).FontSize(12).TextColor(t.TextMuted)
-			kinds := []string{i18n.T("tasks.kind_web"), i18n.T("tasks.kind_openai"), i18n.T("tasks.kind_tcp")}
+			kinds := make([]string, len(editPortKinds))
+			for i, kind := range editPortKinds {
+				kinds[i] = portKindName(kind)
+			}
 			for i := 0; i < len(e.ports); i++ {
 				p := e.ports[i]
 				removed := false
@@ -301,9 +308,35 @@ func (a *App) taskEditorPage(c *ui.Context) {
 							}
 						})
 						ui.Field(c, i18n.T("tasks.port_local"), func() { ui.NumberInput(c, &p.local, 0, 65535, 1) })
-						ui.Field(c, i18n.T("tasks.port_path"), func() {
+						pathLabel := i18n.T("tasks.port_path")
+						if editPortKinds[p.kind] == plugins.PortAPI {
+							pathLabel = i18n.T("tasks.api_base_path")
+						}
+						ui.Field(c, pathLabel, func() {
 							ui.TextInput(c, &p.path).Font("monospace").Placeholder(example("/")).Autocorrect(false).Capitalize(ui.CapitalizeNone)
 						})
+						if kind := editPortKinds[p.kind]; kind == plugins.PortAPI || kind == plugins.PortOpenAI {
+							choices := []string{i18n.T("tasks.bearer_none")}
+							for _, field := range e.fields {
+								if key := strings.TrimSpace(field.key); editFieldKinds[field.kind] == plugins.FieldPassword && key != "" {
+									choices = append(choices, key)
+								}
+							}
+							if len(choices) > 1 || p.bearerField != "" {
+								ui.Field(c, i18n.T("tasks.bearer_label"), func() {
+									cur := p.bearerField
+									if cur == "" {
+										cur = choices[0]
+									}
+									if ui.Select(c, &cur, choices).Changed() {
+										if cur == choices[0] {
+											cur = ""
+										}
+										p.bearerField = cur
+									}
+								})
+							}
+						}
 					})
 					ui.Row(c).Children(func() {
 						ui.Spacer(c)

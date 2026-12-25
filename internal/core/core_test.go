@@ -52,10 +52,13 @@ func TestCheckBalanceStops(t *testing.T) {
 	s := &Session{Phase: PhaseRunning, sessionRecord: sessionRecord{Account: a.Email, StartBalance: 100, Guards: Guards{SpendCap: 10}}}
 	m.Accounts = []*Account{a}
 	m.Sessions = []*Session{s}
+	defer m.Close()
+	wait := forwardPosts(t, m)
 	m.checkBalance(a)
 	if s.Phase != PhaseStopping || s.StopReason != "budget" {
 		t.Errorf("phase %s, reason %q after spending 12 of 10", s.Phase, s.StopReason)
 	}
+	wait(func() bool { return s.Phase == PhaseStopped })
 }
 
 // Older settings default to background operation, and an explicit opt-out

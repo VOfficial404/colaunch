@@ -417,47 +417,31 @@ func (a *App) endpoints(c *ui.Context, s *core.Session) {
 	}
 	ui.Column(c).Gap(6).Padding(12).Radius(8).Background(t.Background).Children(func() {
 		for _, f := range s.Forwards {
-			if f.Err != "" {
-				ui.Column(c.Key(f)).Gap(6).Children(func() {
-					ui.Text(c, fmt.Sprintf("%s :%d — %s", f.Port.Name, f.Port.Remote, f.Err)).TextColor(t.Danger).FontSize(13)
-					a.publicLink(c, s, f.Port)
-				})
+			if gatewayRemote(s, f.Port.Remote) {
 				continue
 			}
-			switch f.Port.Kind {
-			case plugins.PortOpenAI:
-				a.copyable(c, i18n.T("ep.openai"), s.OpenAI())
-				if s.Result != nil && s.Result.Model != "" {
-					a.copyable(c, i18n.T("ep.model"), s.Result.Model)
-				}
-				if s.Result != nil && s.Result.APIKey != "" {
-					a.copyable(c, i18n.T("ep.key"), s.Result.APIKey)
-				}
-				ui.Row(c).Gap(8).Children(func() {
-					if labeledButton(c, iconGlobe, i18n.T("ep.webchat"), false).Clicked() {
-						openURL(f.URL())
-					}
-				})
-				ui.Column(c.Key(f)).Gap(6).Children(func() { a.publicLink(c, s, f.Port); a.domainLink(c, s, f) })
-			case plugins.PortWeb, plugins.PortComfy:
-				ui.Column(c.Key(f)).Gap(6).Children(func() {
-					if address := f.URL(); address != "" {
+			ui.Column(c.Key(f)).Gap(6).Children(func() {
+				if f.Err != "" {
+					ui.Text(c, fmt.Sprintf("%s :%d — %s", f.Port.Name, f.Port.Remote, f.Err)).TextColor(t.Danger).FontSize(13)
+				} else if !f.Port.Kind.HTTP() {
+					a.copyable(c, f.Port.Name, f.Address())
+				} else if address := f.URL(); address != "" && f.Port.Kind != plugins.PortAPI {
+					if f.Port.Kind == plugins.PortOpenAI {
+						a.copyable(c, i18n.T("modelui.local"), localBase(f.Port, f.Address()))
+						if labeledButton(c, iconGlobe, i18n.T("ep.webchat"), false).Clicked() {
+							openURL(address)
+						}
+					} else {
 						a.copyable(c, f.Port.Name, address)
 						if labeledButton(c, iconExternal, i18n.T("open"), false).Clicked() {
 							openURL(address)
 						}
-					} else {
-						ui.Text(c, fmt.Sprintf("%s · %s", f.Port.Name, f.ListeningAddress())).FontSize(13)
 					}
-					if f.Port.Kind == plugins.PortComfy {
-						a.forwardHealth(c.Key("health"), s, f)
-					}
-					a.publicLink(c, s, f.Port)
-					a.domainLink(c, s, f)
-				})
-			default:
-				a.copyable(c, f.Port.Name, f.Address())
-			}
+				} else {
+					ui.Text(c, fmt.Sprintf("%s :%d", f.Port.Name, f.Port.Remote)).FontSize(13)
+				}
+				a.portActions(c, s, f.Port, f)
+			})
 		}
 		a.unforwardedLinks(c, s, unforwarded)
 		if s.Result != nil {

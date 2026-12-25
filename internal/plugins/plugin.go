@@ -81,6 +81,8 @@ const (
 	// PortOpenAI serves an OpenAI-compatible API under /v1, and may have
 	// a web page at /.
 	PortOpenAI PortKind = "openai"
+	// PortAPI serves a model's native HTTP API. Path is its base path.
+	PortAPI PortKind = "api"
 	// PortWeb serves a web page.
 	PortWeb PortKind = "web"
 	// PortComfy serves ComfyUI: its web page at /, and its API, which
@@ -97,8 +99,11 @@ type Port struct {
 	Remote int      `json:"remote"`
 	Local  int      `json:"local"`
 	Kind   PortKind `json:"kind"`
-	// Path is where a web page is, as "/".
+	// Path opens the web page, or sets the base path of a native API.
 	Path string `json:"path,omitempty"`
+	// BearerField names a password field used only by this service. A task
+	// manifest holds the field name, never its credential.
+	BearerField string `json:"bearer_field,omitempty"`
 }
 
 // Result is what a plugin started.
