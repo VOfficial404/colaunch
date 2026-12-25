@@ -266,6 +266,11 @@ func (a *App) sessionCard(c *ui.Context, s *core.Session) {
 					a.page = pageCreate
 				}
 			}
+			if s.Phase == core.PhaseRunning && s.SupportsModels() {
+				if labeledButton(c, iconFolder, i18n.T("nav.models"), false).Clicked() {
+					a.models.selected, a.page = s.ID, pageModels
+				}
+			}
 			if labeledButton(c, iconLog, i18n.T("runtimes.log"), false).Clicked() {
 				r.showLog[s.ID] = !r.showLog[s.ID]
 			}
@@ -411,6 +416,14 @@ func (a *App) progress(c *ui.Context, s *core.Session) {
 
 func (a *App) endpoints(c *ui.Context, s *core.Session) {
 	t := c.Theme()
+	if s.Models.Action == core.SwitchModel {
+		ui.Text(c, i18n.T("models.switching")).TextColor(t.TextMuted)
+		return
+	}
+	if s.ModelPending {
+		ui.Text(c, i18n.T("models.pending")).TextColor(t.Warning)
+		return
+	}
 	unforwarded := unforwardedPorts(s)
 	if len(s.Forwards) == 0 && len(unforwarded) == 0 {
 		return

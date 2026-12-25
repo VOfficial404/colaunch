@@ -88,6 +88,14 @@ func (a *App) portsPage(c *ui.Context) {
 		}
 		for _, s := range running {
 			section(c.Key(s.ID), shortTitle(s)+" · "+s.Spec.String(), func() {
+				if s.Models.Action == core.SwitchModel {
+					ui.Text(c, i18n.T("models.switching")).TextColor(t.TextMuted)
+					return
+				}
+				if s.ModelPending {
+					ui.Text(c, i18n.T("models.pending")).TextColor(t.Warning)
+					return
+				}
 				shown := 0
 				for _, f := range s.Forwards {
 					if p.hidden[f] || gatewayRemote(s, f.Port.Remote) {

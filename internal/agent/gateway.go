@@ -24,6 +24,9 @@ const GatewayPrefix = "gw-"
 //go:embed gateway.py
 var gatewayScript string
 
+//go:embed usage.py
+var usageScript string
+
 func gatewayPort(port int) bool { return port > 0 && port <= 65535 && port != 8080 }
 
 func gatewayToken(s string) bool {
@@ -80,7 +83,7 @@ func OpenAPIGateway(ctx context.Context, sh colab.Transport, source int, kind, k
 	// Never propagate upload diagnostics, which could contain private data.
 	file, err := PutPrivate(ctx, sh, id, "gateway.json", data)
 	if err == nil {
-		script := "exec python3 -I -u - " + shellQuote(file) + " <<'PY'\n" + gatewayScript + "\nPY\n"
+		script := "exec python3 -I -u - " + shellQuote(file) + " <<'PY'\n" + usageScript + "\n" + imagesGatewayScript + "\n" + gatewayScript + "\nPY\n"
 		err = RunPlugin(ctx, sh, id, script)
 	}
 	if err != nil {

@@ -7,11 +7,10 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
-	"colaunch/internal/agent"
 	"colaunch/internal/colab"
 	"colaunch/internal/comfy"
 	"colaunch/internal/hf"
@@ -53,8 +52,7 @@ func releaseAsset(address string) (api, name string, ok bool) {
 }
 
 // cudaSource is where llama.cpp for CUDA comes from: the settings', when
-// set, else DefaultCUDAURL. custom tells the script that it may run it
-// unverified, when there's no checksum to check it against.
+// set, else DefaultCUDAURL. Both require a published checksum.
 func cudaSource(settings map[string]string) (address, api, asset string, custom bool) {
 	address = strings.TrimSpace(settings["llama_cuda_url"])
 	custom = address != "" && address != DefaultCUDAURL
@@ -161,6 +159,23 @@ func wantQuant(ref hf.Ref, values map[string]string) string {
 	return ""
 }
 
+var shardSuffix = regexp.MustCompile(`(?i)-(\d{5})-of-(\d{5})\.gguf$`)
+
+// hf.Quants groups the shards present in the listing. A truncated listing
+// must not produce a successful preflight and stop a working server.
+func completeShards(files []string) bool {
+	for i, name := range files {
+		m := shardSuffix.FindStringSubmatch(name)
+		if m == nil {
+			return len(files) == 1
+		}
+		if atoi(m[1], 0) != i+1 || atoi(m[2], 0) != len(files) {
+			return false
+		}
+	}
+	return len(files) != 0
+}
+
 func (l Llama) Deploy(ctx context.Context, env *Env) (*Result, error) {
 	ref, err := hf.ParseRef(env.Values["repo"])
 	if err != nil {
@@ -218,50 +233,57 @@ func (l Llama) Deploy(ctx context.Context, env *Env) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	tokenFile := ""
-	if token := hf.TokenFor(endpoint, env.HFToken); token != "" {
-		if tokenFile, err = agent.PutPrivate(ctx, env.Shell, l.ID(), "hf-token", []byte(token)); err != nil {
-			return nil, err
+	if !completeShards(choice.Files) {
+		return nil, fmt.Errorf("%s: incomplete %s shards", ref.Repo, choice.Name)
+	}
+	proj := hf.Projector(files)
+	byPath := make(map[string]hf.File, len(files))
+	for _, file := range files {
+		byPath[file.Path] = file
+	}
+	var lines []string
+	selected := append([]string(nil), choice.Files...)
+	if proj != "" {
+		selected = append(selected, proj)
+	}
+	for _, name := range selected {
+		if !safeFilePath(name) {
+			return nil, fmt.Errorf("llama: unsafe model path %q", name)
 		}
-	} else if env.HFToken != "" {
-		env.Log("The Hugging Face token isn't sent to %s, which isn't huggingface.co.", endpoint)
+		file := byPath[name]
+		lines = append(lines, fmt.Sprintf("%s/%s/resolve/main/%s %s %d %s 1", endpoint, ref.Repo, name, orDash(file.SHA256), file.Size, name))
 	}
 	cudaURL, cudaAPI, cudaAsset, custom := cudaSource(env.Settings)
-	if custom && gpu == "1" {
-		env.Log("WARNING: llama.cpp for CUDA comes from %s, set in the settings. Without a checksum published beside it (%s.sha256) it runs unverified.", cudaURL, cudaURL)
+	if custom && gpu == "1" && env.Settings["download_only"] != "1" {
+		env.Log("Using the configured CUDA release only if it has a checksum.")
 	}
 	alias := strings.TrimSuffix(path.Base(ref.Repo), "-GGUF")
 	alias = strings.TrimSuffix(alias, "-gguf")
-	proj := hf.Projector(files)
 	vars := map[string]string{
-		"REPO":          ref.Repo,
-		"FILES":         strings.Join(choice.Files, " "),
-		"MMPROJ":        proj,
-		"CTX":           strconv.Itoa(ctxLen),
-		"NGL":           ngl,
-		"GPU":           gpu,
-		"PORT":          strconv.Itoa(LlamaPort),
-		"API_KEY":       env.Values["api_key"],
-		"ALIAS":         alias,
-		"PARALLEL":      strconv.Itoa(max(1, atoi(env.Values["parallel"], 1))),
-		"EXTRA":         env.Values["args"],
-		"HF_TOKEN_FILE": tokenFile,
-		"HF_ENDPOINT":   endpoint,
-		"CUDA_URL":      cudaURL,
-		"CUDA_API":      cudaAPI,
-		"CUDA_ASSET":    cudaAsset,
-		"CUDA_CUSTOM":   map[bool]string{true: "1", false: ""}[custom],
+		"REPO":        ref.Repo,
+		"DOWNLOADS":   strings.Join(lines, "\n"),
+		"FILES":       strings.Join(choice.Files, " "),
+		"MMPROJ":      proj,
+		"CTX":         strconv.Itoa(ctxLen),
+		"NGL":         ngl,
+		"GPU":         gpu,
+		"PORT":        strconv.Itoa(LlamaPort),
+		"API_KEY":     env.Values["api_key"],
+		"ALIAS":       alias,
+		"PARALLEL":    strconv.Itoa(max(1, atoi(env.Values["parallel"], 1))),
+		"EXTRA":       env.Values["args"],
+		"HF_ENDPOINT": endpoint,
+		"CUDA_URL":    cudaURL,
+		"CUDA_API":    cudaAPI,
+		"CUDA_ASSET":  cudaAsset,
 	}
-	var b strings.Builder
-	b.WriteString("#!/bin/bash\n")
-	for _, k := range sortedKeys(vars) {
-		fmt.Fprintf(&b, "export L_%s=%s\n", k, ShellQuote(vars[k]))
-	}
-	b.WriteString(llamaScript)
-	if err := deployScript(ctx, env, l.ID(), b.String(), l.readyCheck(), 90*time.Minute); err != nil {
+	if err := deployBuiltin(ctx, env, l.ID(), "L", vars, llamaScript, l.readyCheck()); err != nil {
 		return nil, err
 	}
 	env.Phase("ready")
+	if env.Settings["download_only"] == "1" {
+		return &Result{Model: alias, Info: [][2]string{{"model", alias}, {"quant", choice.Name}}}, nil
+	}
 	local := atoi(env.Values["local_port"], 8080)
 	info := [][2]string{
 		{"model", alias},

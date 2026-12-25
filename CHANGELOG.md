@@ -2,6 +2,13 @@
 
 The release workflow takes a version's notes from its section here.
 
+## [0.1.21]
+
+- Call `GET /v1/models` and `POST /v1/images/generations` through the protected ComfyUI gateway for Qwen-Image, FLUX.1 and Z-Image. Receive PNGs as `b64_json`. Native image and video workflows remain available.
+- Add, limit and revoke gateway keys from **API / reverse proxy**. Each key has independent request and concurrency limits, active requests and byte counters. The runtime enforces them while the desktop is offline.
+- Open **Models** to check GPU use, download weights without restarting the service, remove unused GGUF files or switch models on the same runtime. Colaunch stages the download first and attempts to restore the previous model if startup fails.
+- Reuse compatible ComfyUI installations and llama.cpp builds, verify cached downloads and resume interrupted transfers. Optional caching on an already mounted Google Drive is off by default. Custom CUDA packages now need a published checksum or Colaunch tries a source build.
+
 ## [0.1.20]
 
 - Open **API / reverse proxy** on a runtime or port to copy the correct local endpoint or enable a protected, per-port gateway on the runtime. Publish separately through a Quick Tunnel or a named Cloudflare Tunnel. The gateway also works when the local relay is down.

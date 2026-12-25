@@ -232,6 +232,10 @@ func (a *App) gatewayPanel(c *ui.Context, s *core.Session, p plugins.Port, g *co
 			ui.Text(c, i18n.T("modelui.bearer")).FontSize(12).Selectable()
 		}
 		a.publishedBases(c, s, p, g.Remote)
+		a.imageEndpoint(c, s, p, g)
+		if g.Key != "" && a.m.Settings.Risky.PublicLinks {
+			a.apiUsage(c, s, g, report)
+		}
 		busy := published(s, g.Remote)
 		if busy {
 			ui.Text(c, i18n.T("modelui.closeLinks")).FontSize(12).TextColor(t.Warning)

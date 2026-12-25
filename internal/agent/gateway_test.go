@@ -48,7 +48,15 @@ func (g *gatewayRuntime) public(text string) {
 func (g *gatewayRuntime) Upload(_ context.Context, path string, data []byte) error {
 	switch path {
 	case PluginDir(g.id) + "/private/test/gateway.json":
+		if err := os.Mkdir(filepath.Dir(g.config), 0700); err != nil {
+			return err
+		}
 		return os.WriteFile(g.config, data, 0600)
+	case PluginDir(g.id) + "/private/test/usage.json":
+		if err := os.MkdirAll(filepath.Dir(g.config), 0700); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(filepath.Dir(g.config), "usage.json"), data, 0600)
 	case PluginDir(g.id) + "/run.sh":
 		g.script = string(data)
 		g.public(g.script)
@@ -60,6 +68,8 @@ func (g *gatewayRuntime) Upload(_ context.Context, path string, data []byte) err
 func (g *gatewayRuntime) Run(ctx context.Context, cmd string) (string, int, error) {
 	g.public(cmd)
 	switch {
+	case strings.HasPrefix(cmd, "python3 -I -c "):
+		return g.runUsage(ctx, cmd)
 	case strings.Contains(cmd, "'private'"):
 		return PluginDir(g.id) + "/private/test", 0, nil
 	case strings.Contains(cmd, "'seal'"), strings.Contains(cmd, "'prepare'"):
@@ -113,7 +123,7 @@ func startGateway(t *testing.T, server *httptest.Server, kind, backend, basePath
 	t.Helper()
 	dir := t.TempDir()
 	source := server.Listener.Addr().(*net.TCPAddr).Port
-	g := &gatewayRuntime{t: t, id: "gw-" + strconv.Itoa(source), config: filepath.Join(dir, "private.json"), activity: filepath.Join(dir, "activity")}
+	g := &gatewayRuntime{t: t, id: "gw-" + strconv.Itoa(source), config: filepath.Join(dir, "test", "private.json"), activity: filepath.Join(dir, "activity")}
 	stop := func() {
 		if g.cmd != nil {
 			if err := StopAPIGateway(context.Background(), g, source); err != nil {
@@ -464,7 +474,8 @@ func TestGatewayComfyWebSocket(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	base, _, _ := startGateway(t, server, "comfyui", "", "")
+	base, runtime, _ := startGateway(t, server, "comfyui", "", "")
+	runtime.usage(GatewayChange{Op: "set", Concurrent: 1})
 	gatewayRequest(t, "POST", base+"/manager/install", gatewayTestKey, nil, 403)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -479,6 +490,7 @@ func TestGatewayComfyWebSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.CloseNow()
+	gatewayRequest(t, "GET", base+"/system_stats", gatewayTestKey, nil, 429)
 	data := make([]byte, 128<<10)
 	rand.Read(data)
 	c.SetReadLimit(int64(len(data)))
@@ -488,6 +500,11 @@ func TestGatewayComfyWebSocket(t *testing.T) {
 	kind, got, err := c.Read(ctx)
 	if err != nil || kind != websocket.MessageBinary || !bytes.Equal(data, got) {
 		t.Fatalf("WS round trip: %v", err)
+	}
+	c.CloseNow()
+	row := runtime.usage(GatewayChange{Op: "list"})[0]
+	if row.Requests != 1 || row.Active != 0 || row.Up < uint64(len(data)) || row.Down < uint64(len(data)) {
+		t.Fatalf("WS accounting: %+v", row)
 	}
 }
 

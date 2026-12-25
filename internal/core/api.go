@@ -20,12 +20,17 @@ const gatewayHealth = "/__colaunch/health"
 type ModelAPI struct {
 	Source             plugins.Port
 	Remote             int
-	Key                string `json:"-"`
+	Key                string               `json:"-"`
+	Usage              []agent.GatewayUsage `json:"-"`
+	UsageBusy          bool                 `json:"-"`
+	UsageError         string               `json:"-"`
+	keys               map[int]string
+	lastKey            int
 	Starting, Stopping bool
 	Err                string
 
 	cancel    context.CancelFunc
-	done      <-chan struct{} // launch, including cleanup of failed starts
+	done      <-chan struct{} // current launch or private control operation
 	stopDone  <-chan struct{}
 	uncertain bool // failed cleanup still reserves the source
 	disable   bool // close after both kinds of tunnel have stopped
@@ -168,6 +173,7 @@ func (m *Manager) StartModelAPI(s *Session, source int) error {
 				return
 			}
 			g.Remote, g.Key = remote, key
+			g.Usage = []agent.GatewayUsage{{ID: 0}}
 			_, declared := s.declaredPort(remote)
 			if declared || s.linked(remote) || !m.Settings.Risky.PublicLinks || s.Phase != PhaseRunning {
 				g.Key = ""
@@ -219,7 +225,7 @@ func (m *Manager) StopModelAPI(s *Session, source int) error {
 				m.Notify("error", s.Title(), g.Err)
 				return
 			}
-			g.Key = ""
+			g.Key, g.keys, g.Usage = "", nil, nil
 			delete(s.apis, source)
 		})
 	}()

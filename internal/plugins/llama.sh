@@ -6,29 +6,9 @@ set -uo pipefail
 phase() { echo "@@PHASE $1@@"; }
 die() { echo "ERROR: $*"; exit 1; }
 
-# The Hugging Face token comes, when it may, in a file of its own that
-# only root reads: it's read for the downloads, removed after them, and
-# llama-server never gets it. A token from elsewhere isn't used.
-unset HF_TOKEN HUGGING_FACE_HUB_TOKEN
-HF_TOKEN_VALUE=""
-forget_token() {
-  [ -n "${L_HF_TOKEN_FILE:-}" ] && rm -f "$L_HF_TOKEN_FILE"
-  HF_TOKEN_VALUE=""
-}
-
-# Keep the watchdog from taking downloads and builds for idleness.
-( while true; do touch "$COLAUNCH_BUSY"; sleep 30; done ) &
-BUSY_PID=$!
-trap 'kill $BUSY_PID 2>/dev/null; forget_token' EXIT
-
+cache_begin "$L_HF_TOKEN_FILE" "$L_DOWNLOAD_ONLY" "$L_DRIVE_CACHE"
 ROOT="$COLAUNCH_HOME/llama"
-MODELS="$COLAUNCH_HOME/models"
-mkdir -p "$ROOT" "$MODELS"
-ARCH="$(uname -m)"
-# Where Colab keeps CUDA's libraries, which the prebuilt server links to.
-export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
-
-works() { "$1" --version >/dev/null 2>&1; }
+DIR="$COLAUNCH_HOME/models/${L_REPO//\//__}"
 
 # ------------------------------------------------------------ checking
 
@@ -59,17 +39,6 @@ for a in rel.get("assets") or []:
 }
 
 is_sha256() { [[ "$1" =~ ^[0-9a-fA-F]{64}$ ]]; }
-
-# check_sum FILE SHA256 NAME
-check_sum() {
-  local got
-  got="$(sha256sum "$1" | awk '{print $1}')"
-  if [ "${got,,}" != "${2,,}" ]; then
-    echo "Checksum mismatch for $3: sha256 $got, expected $2. Not using it."
-    return 1
-  fi
-  echo "Checksum verified: sha256 $got"
-}
 
 # safe_extract ARCHIVE DIR unpacks a .tar.gz or .zip into DIR: regular
 # files only, none outside DIR. A link to a file beside it, as libraries'
@@ -145,15 +114,43 @@ for _ in range(len(links)):
 PY
 }
 
-# fetch URL FILE SHA256 NAME downloads URL to FILE and checks it against
-# SHA256, unless that's "", for an address of the settings that has no
-# checksum.
-fetch() {
-  rm -f "$2"
-  curl -fL --retry 3 -sS -o "$2" "$1" || { rm -f "$2"; return 1; }
-  if [ -n "$3" ]; then
-    check_sum "$2" "$3" "$4" || { rm -f "$2"; return 1; }
+# Key the install by the exact release and the machine it runs on. The
+# manifest covers libraries and newly added files as well as the server.
+install_dir() {
+  local key
+  key="$(printf '%s\0' v2 "$ARCH" "$HARDWARE" "$@" | sha256sum | cut -d' ' -f1)" || return 1
+  is_sha256 "$key" && printf '%s/%s-%s' "$ROOT" "$1" "$key"
+}
+
+manifest() {
+  (cd "$1" && [ -z "$(find . ! -type d ! -type f -print -quit)" ] &&
+    find . -type f -print0 | sort -z | xargs -0 -r sha256sum)
+}
+
+use_server() {
+  local dir="$1" bin
+  if [ "$2" = cached ]; then
+    [ -s "$dir.sha256" ] && [ ! -L "$dir" ] &&
+      manifest "$dir" | cmp -s - "$dir.sha256" || return 1
   fi
+  bin="$(find "$dir" -name llama-server -type f -print -quit)" || return 1
+  [ -n "$bin" ] && [ -x "$bin" ] && "$bin" --version >/dev/null 2>&1 || return 1
+  if [ "$2" = new ]; then
+    manifest "$dir" >"$dir.tmp" && mv -f "$dir.tmp" "$dir.sha256" || return 1
+  fi
+  SERVER="$bin"
+}
+
+prebuilt() {
+  local dir archive
+  dir="$(install_dir "$1" "$2" "$3")" || return 1
+  use_server "$dir" cached && return 0
+  archive="$ROOT/$3.archive"
+  cache_file "$2" "$3" 0 "$archive" - || return 1
+  rm -rf "$dir" && safe_extract "$archive" "$dir" || return 1
+  rm -f "$archive" "$archive.sha256"
+  find "$dir" -type f -name llama-server -exec chmod +x {} + || return 1
+  use_server "$dir" new
 }
 
 LATEST=""
@@ -166,38 +163,16 @@ latest_release() {
 # ------------------------------------------------------------ llama.cpp
 
 get_cuda_prebuilt() {
-  local dir="$ROOT/cuda"
-  [ -f "$dir/.ok" ] && [ -x "$dir/llama-server" ] && works "$dir/llama-server" && { SERVER="$dir/llama-server"; return 0; }
-  [ -n "$L_CUDA_URL" ] && [ "$ARCH" = x86_64 ] || return 1
+  [[ "$L_CUDA_URL" == https://* ]] && [ "$ARCH" = x86_64 ] || return 1
   # The checksum: the asset's digest in GitHub's API, else the .sha256
   # published beside it.
   local want=""
   if [ -n "$L_CUDA_API" ]; then
     want="$(release_json "$L_CUDA_API" 2>/dev/null | gh_release name "$L_CUDA_ASSET" | awk '{print $2}')"
   fi
-  is_sha256 "$want" || want="$(curl -fsSL --retry 3 "$L_CUDA_URL.sha256" 2>/dev/null | awk 'NR==1{print $1}')"
-  is_sha256 "$want" || want=""
-  if [ -z "$want" ]; then
-    if [ "$L_CUDA_CUSTOM" = 1 ]; then
-      echo "WARNING: $L_CUDA_URL, the address in the settings, has no checksum: it runs UNVERIFIED."
-    else
-      echo "No checksum for $L_CUDA_URL: not running it unverified."
-      return 1
-    fi
-  fi
-  echo "Downloading llama.cpp for CUDA: $L_CUDA_URL"
-  rm -rf "$dir"
-  local archive="$ROOT/cuda-download"
-  fetch "$L_CUDA_URL" "$archive" "$want" "llama.cpp for CUDA" || return 1
-  safe_extract "$archive" "$dir" || { rm -rf "$archive" "$dir"; return 1; }
-  rm -f "$archive"
-  local bin
-  bin="$(find "$dir" -name llama-server -type f | head -1)"
-  [ -n "$bin" ] || return 1
-  chmod +x "$bin"
-  if works "$bin"; then SERVER="$bin"; touch "$dir/.ok"; return 0; fi
-  echo "The prebuilt llama-server doesn't run here:"; "$bin" --version 2>&1 | tail -3
-  return 1
+  is_sha256 "$want" || want="$(curl -q -fsSL --proto =https --globoff --retry 3 -- "$L_CUDA_URL.sha256" 2>/dev/null | awk 'NR==1{print $1}')"
+  is_sha256 "$want" || return 1
+  prebuilt cuda "$L_CUDA_URL" "$want"
 }
 
 # latest_tag prints the tag of llama.cpp's latest release, which a build
@@ -215,14 +190,15 @@ latest_tag() {
 
 build_from_source() {
   local dir="$ROOT/src" cuda="$1"
-  local out="$ROOT/built-$cuda/llama-server"
-  [ -x "$out" ] && works "$out" && { SERVER="$out"; return 0; }
-  phase build
   local tag
   tag="$(latest_tag)" || { echo "Couldn't find llama.cpp's latest release."; return 1; }
+  local out
+  out="$(install_dir "built-$cuda" "$tag")" || return 1
+  use_server "$out" cached && return 0
+  phase build
   echo "Building llama.cpp $tag (CUDA=$cuda). This takes a few minutes."
-  command -v cmake >/dev/null || pip install -q cmake
-  rm -rf "$dir"
+  command -v cmake >/dev/null || pip install -q cmake || return 1
+  rm -rf "$dir" || return 1
   git -c advice.detachedHead=false clone --depth 1 --branch "$tag" https://github.com/ggml-org/llama.cpp "$dir" || return 1
   local flags=(-DLLAMA_CURL=OFF -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DCMAKE_BUILD_TYPE=Release)
   if [ "$cuda" = 1 ]; then
@@ -232,17 +208,12 @@ build_from_source() {
     flags+=(-DGGML_CUDA=ON "-DCMAKE_CUDA_ARCHITECTURES=${cc:-75}")
   fi
   cmake -S "$dir" -B "$dir/build" "${flags[@]}" >/dev/null || return 1
-  cmake --build "$dir/build" --target llama-server -j"$(nproc)" 2>&1 | grep -E '^\[ *[0-9]+%\]' | awk 'NR%10==0' || true
-  [ -x "$dir/build/bin/llama-server" ] || return 1
-  mkdir -p "$(dirname "$out")" && cp "$dir/build/bin/llama-server" "$out"
-  SERVER="$out"
+  cmake --build "$dir/build" --target llama-server -j"$(nproc)" 2>&1 | awk '/^\[ *[0-9]+%\]/ && NR%10==0' || return 1
+  rm -rf "$out" && mkdir -p "$out" && cp "$dir/build/bin/llama-server" "$out/" || return 1
+  use_server "$out" new
 }
 
 get_cpu_prebuilt() {
-  local dir="$ROOT/cpu-$ARCH"
-  local bin
-  bin="$(find "$dir" -name llama-server -type f 2>/dev/null | head -1)"
-  [ -f "$dir/.ok" ] && [ -n "$bin" ] && works "$bin" && { SERVER="$bin"; return 0; }
   local want="ubuntu-x64"
   [ "$ARCH" = aarch64 ] && want="ubuntu-arm64"
   latest_release || return 1
@@ -253,81 +224,32 @@ get_cpu_prebuilt() {
     echo "llama.cpp's release gives no checksum for $url: not running it unverified."
     return 1
   fi
-  echo "Downloading llama.cpp: $url"
-  rm -rf "$dir"
-  local archive="$ROOT/cpu-download"
-  fetch "$url" "$archive" "$sum" "$(basename "$url")" || return 1
-  safe_extract "$archive" "$dir" || { rm -rf "$archive" "$dir"; return 1; }
-  rm -f "$archive"
-  find "$dir" -type f \( -name 'llama-*' -o -name '*.so*' \) -exec chmod +x {} +
-  bin="$(find "$dir" -name llama-server -type f | head -1)"
-  [ -n "$bin" ] && works "$bin" && { SERVER="$bin"; touch "$dir/.ok"; return 0; }
-  return 1
+  prebuilt cpu "$url" "$sum"
 }
 
-phase llama
-SERVER=""
-if [ "$L_GPU" = 1 ]; then
-  get_cuda_prebuilt || build_from_source 1 || die "couldn't get llama.cpp for CUDA"
-else
-  get_cpu_prebuilt || build_from_source 0 || die "couldn't get llama.cpp"
-fi
-echo "llama-server: $SERVER"
-"$SERVER" --version 2>&1 | grep -i version | head -1
-
-# ------------------------------------------------------------ the model
-
-phase download
-export HF_ENDPOINT="$L_HF_ENDPOINT"
-if [ -n "$L_HF_TOKEN_FILE" ] && [ -f "$L_HF_TOKEN_FILE" ]; then
-  HF_TOKEN_VALUE="$(cat "$L_HF_TOKEN_FILE")"
-fi
-DIR="$MODELS/${L_REPO//\//__}"
-mkdir -p "$DIR"
-# hf_curl is curl with the token, if any, in a header that goes through a
-# pipe, not on the command line, which others can read.
-hf_curl() {
-  if [ -n "$HF_TOKEN_VALUE" ]; then
-    curl -K <(printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN_VALUE") "$@"
+install_llama() {
+  phase llama
+  mkdir -p "$ROOT" || die "no llama directory"
+  ARCH="$(uname -m)"
+  export LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib64-nvidia:${LD_LIBRARY_PATH:-}"
+  HARDWARE="$(grep -m1 -E '^(flags|Features)' /proc/cpuinfo; getconf GNU_LIBC_VERSION)"
+  if [ "$L_GPU" = 1 ]; then
+    HARDWARE+="$(nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv,noheader; /usr/local/cuda/bin/nvcc --version)"
+    get_cuda_prebuilt || build_from_source 1 || die "couldn't get llama.cpp for CUDA"
   else
-    curl "$@"
+    get_cpu_prebuilt || build_from_source 0 || die "couldn't get llama.cpp"
   fi
+  echo "llama-server: $SERVER"
 }
-download() {
-  local f="$1" dest="$DIR/$1"
-  [ -s "$dest" ] && [ ! -e "$dest.part" ] && { echo "Have $f"; return 0; }
-  mkdir -p "$(dirname "$dest")"
-  echo "Downloading $f"
-  if python3 -c "import huggingface_hub" 2>/dev/null; then
-    HF_TOKEN="$HF_TOKEN_VALUE" HF_HUB_DISABLE_PROGRESS_BARS=1 python3 - "$f" <<'PY' && return 0
-import os, sys
-from huggingface_hub import hf_hub_download
-try:
-    import hf_transfer  # noqa: F401
-    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-except ImportError:
-    pass
-# No token means none, not one huggingface_hub keeps elsewhere.
-token = os.environ.pop("HF_TOKEN", "") or False
-hf_hub_download(os.environ["L_REPO"], sys.argv[1], local_dir=os.environ["DIR"], token=token)
-PY
-    echo "huggingface_hub failed; trying curl"
-  fi
-  touch "$dest.part"
-  hf_curl -fL --retry 5 -C - -o "$dest" "$HF_ENDPOINT/$L_REPO/resolve/main/$f" --progress-bar 2>&1 | tr '\r' '\n' | awk 'NR%40==0' || return 1
-  rm -f "$dest.part"
-}
-export DIR
-for f in $L_FILES; do download "$f" || die "couldn't download $f"; done
-[ -n "$L_MMPROJ" ] && { download "$L_MMPROJ" || L_MMPROJ=""; }
-forget_token
-unset HF_TOKEN_VALUE L_HF_TOKEN_FILE HF_ENDPOINT
+
+if [ "$DOWNLOAD_ONLY" != 1 ]; then install_llama 9>&-; fi
+cache_models "$DIR" "$L_DOWNLOADS" || die "model download failed"
 
 # ------------------------------------------------------------ serve
 
+cache_finish
 phase start
-kill $BUSY_PID 2>/dev/null
-FIRST="$DIR/$(echo $L_FILES | awk '{print $1}')"
+FIRST="$DIR/${L_FILES%% *}"
 ARGS=(-m "$FIRST" --host 127.0.0.1 --port "$L_PORT" -c "$L_CTX" -np "$L_PARALLEL" --alias "$L_ALIAS" --jinja --metrics)
 [ -n "$L_NGL" ] && ARGS+=(-ngl "$L_NGL")
 [ -n "$L_MMPROJ" ] && ARGS+=(--mmproj "$DIR/$L_MMPROJ")

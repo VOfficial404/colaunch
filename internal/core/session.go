@@ -74,6 +74,8 @@ type Session struct {
 	Domains        map[int]*DomainLink
 	apis           map[int]*ModelAPI
 	sharingBlocked bool
+	Models         ModelState
+	launchSettings map[string]string // immutable snapshot taken when Launch begins
 
 	waitingForAccount bool
 
@@ -174,6 +176,9 @@ func (s *Session) Uptime() time.Duration {
 // OpenAI returns the base URL of the session's OpenAI-compatible API on
 // this machine, "" for none.
 func (s *Session) OpenAI() string {
+	if s.ModelPending || s.Models.Action == SwitchModel {
+		return ""
+	}
 	for _, f := range s.Forwards {
 		if f.Port.Kind == plugins.PortOpenAI {
 			// Keep a conversation on its original backend across reconnects.
@@ -299,8 +304,9 @@ func (m *Manager) Launch(form DeployForm) (*Session, error) {
 			Guards:  form.Guards,
 			Created: time.Now(),
 		},
-		Phase:        PhaseValidating,
-		secretFields: m.rememberFields(p.ID()),
+		Phase:          PhaseValidating,
+		secretFields:   m.rememberFields(p.ID()),
+		launchSettings: m.deploySettings(),
 	}
 	if err := s.captureBalance(a, s.Created); err != nil {
 		return nil, err
@@ -511,34 +517,15 @@ func (m *Manager) launch(ctx context.Context, s *Session, a *Account, p plugins.
 	}
 
 	m.phase(s, gen, PhaseDeploying)
-	settings := map[string]string{"llama_cuda_url": m.Settings.LlamaCUDAURL}
-	env := &plugins.Env{
-		Values:   s.Values,
-		Shell:    sh,
-		Spec:     got.spec,
-		Status:   st,
-		Lang:     m.Lang(),
-		HFToken:  m.HFToken(),
-		Settings: settings,
-		Log:      func(f string, args ...any) { m.logf(s, f, args...) },
-		Phase: func(p string) {
-			m.Post(func() {
-				if s.currentGeneration(gen) {
-					s.PluginPhase = p
-				}
-			})
-		},
-		Control: func(ctx context.Context) (colab.Transport, error) {
-			return m.shellOf(ctx, s, a)
-		},
-		ReadWaitStatus: func(ctx context.Context, plugin, nonce string) (colab.WaitStatus, error) {
-			return runtimeWaitStatus(ctx, s, a, plugin, nonce)
-		},
-	}
-	if _, ok := sh.(*colab.SSH); ok {
-		env.Stream = func(ctx context.Context, command, ready string) (plugins.StreamConn, *bufio.Reader, error) {
-			return m.stream(ctx, s, a, command, ready)
-		}
+	env := m.deploymentEnv(s, a, sh, gen, st)
+	env.Spec, env.Values, env.Settings = got.spec, s.Values, s.launchSettings
+	env.Lang, env.HFToken = m.Lang(), m.HFToken()
+	env.Phase = func(p string) {
+		m.Post(func() {
+			if s.currentGeneration(gen) {
+				s.PluginPhase = p
+			}
+		})
 	}
 	res, err := p.Deploy(ctx, env)
 	if err != nil {
@@ -714,6 +701,7 @@ func (m *Manager) Stop(s *Session, reason string) {
 		return
 	}
 	a := m.Account(s.Account)
+	s.cancelModelWork()
 	s.Phase = PhaseStopping
 	s.StopReason = reason
 	s.mu.Lock()
@@ -979,6 +967,7 @@ func (m *Manager) gone(s *Session, gen int) {
 		s.Phase = PhaseStopped
 		go s.closeGeneration(closingGen)
 		s.StoppedAt = time.Now()
+		s.cancelModelWork()
 		s.StopReason = "gone"
 		s.dropSharing()
 		byRuntime := false

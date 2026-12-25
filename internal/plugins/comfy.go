@@ -11,9 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
-	"colaunch/internal/agent"
 	"colaunch/internal/colab"
 	"colaunch/internal/comfy"
 	"colaunch/internal/hf"
@@ -277,7 +275,7 @@ func (c Comfy) Deploy(ctx context.Context, env *Env) (*Result, error) {
 	repoDir := strings.ReplaceAll(pl.ref.Repo, "/", "__")
 	m := comfy.Models{UNet: "colaunch/" + repoDir + "/" + path.Base(main.Path)}
 	rev := "main"
-	if pl.info != nil && pl.info.SHA != "" {
+	if pl.info != nil && safeName.MatchString(pl.info.SHA) {
 		rev = pl.info.SHA
 	}
 	// What to download: "url sha256 size dest token", dest under
@@ -310,14 +308,6 @@ func (c Comfy) Deploy(ctx context.Context, env *Env) (*Result, error) {
 		return nil, err
 	}
 
-	tokenFile := ""
-	if token := hf.TokenFor(endpoint, env.HFToken); token != "" {
-		if tokenFile, err = agent.PutPrivate(ctx, env.Shell, c.ID(), "hf-token", []byte(token)); err != nil {
-			return nil, err
-		}
-	} else if env.HFToken != "" {
-		env.Log("The Hugging Face token isn't sent to %s, which isn't huggingface.co.", endpoint)
-	}
 	vars := map[string]string{
 		"FAMILY":         f.ID,
 		"DOWNLOADS":      strings.Join(lines, "\n"),
@@ -327,22 +317,18 @@ func (c Comfy) Deploy(ctx context.Context, env *Env) (*Result, error) {
 		"COMFY_TAG":      ComfyUITag,
 		"COMFY_COMMIT":   ComfyUICommit,
 		"GGUF_COMMIT":    ComfyGGUF,
-		"HF_TOKEN_FILE":  tokenFile,
 		"HF_ENDPOINT":    endpoint,
 		"OFFLOAD":        map[bool]string{true: "1", false: ""}[fit == "offload"],
 		"COMFY_UPSTREAM": "https://github.com/Comfy-Org/ComfyUI.git",
 		"GGUF_UPSTREAM":  "https://github.com/leejet/ComfyUI-GGUF.git",
 	}
-	var b strings.Builder
-	b.WriteString("#!/bin/bash\n")
-	for _, k := range sortedKeys(vars) {
-		fmt.Fprintf(&b, "export C_%s=%s\n", k, ShellQuote(vars[k]))
-	}
-	b.WriteString(comfyScript)
-	if err := deployScript(ctx, env, c.ID(), b.String(), c.readyCheck(ComfyPort), 90*time.Minute); err != nil {
+	if err := deployBuiltin(ctx, env, c.ID(), "C", vars, comfyScript, c.readyCheck(ComfyPort)); err != nil {
 		return nil, err
 	}
 	env.Phase("ready")
+	if env.Settings["download_only"] == "1" {
+		return &Result{Model: alias, Info: [][2]string{{"model", alias}, {"quant", choice.Name}, {"family", f.ID}}}, nil
+	}
 	info := [][2]string{
 		{"model", alias},
 		{"family", f.ID},

@@ -43,6 +43,7 @@ type Settings struct {
 	HFEndpoint string `json:"hf_endpoint,omitempty"`
 	// LlamaCUDAURL is where prebuilt llama.cpp for CUDA downloads from.
 	LlamaCUDAURL string `json:"llama_cuda_url,omitempty"`
+	DriveCache   bool   `json:"drive_cache,omitempty"`
 	// ActiveAccount is the email of the account new runtimes go to.
 	ActiveAccount string `json:"active_account"`
 	// MaxAttempts is how many times to assign a GPU before giving up
@@ -213,9 +214,11 @@ type accountRecord struct {
 // sessionRecord is a session as it's kept, to find its runtime again
 // after the app restarts.
 type sessionRecord struct {
-	ID           string            `json:"id"`
-	RuntimeID    string            `json:"runtime_id"`
-	StopPending  bool              `json:"stop_pending,omitempty"`
+	ID          string `json:"id"`
+	RuntimeID   string `json:"runtime_id"`
+	StopPending bool   `json:"stop_pending,omitempty"`
+	// A service restart interrupted by app exit must not re-advertise a stale model.
+	ModelPending bool              `json:"model_pending,omitempty"`
 	Account      string            `json:"account"`
 	Spec         colab.Spec        `json:"spec"`
 	Plugin       string            `json:"plugin"`

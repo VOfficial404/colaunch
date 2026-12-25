@@ -108,7 +108,7 @@ var dict = map[string][3]string{
 	"plugins.hf_token":               {"Gets your Hugging Face token", "可读取你的 Hugging Face 令牌", "可讀取你的 Hugging Face 權杖"},
 	"settings.hf_endpoint_https":     {"The endpoint must be an https:// address.", "地址必须以 https:// 开头。", "位址必須以 https:// 開頭。"},
 	"settings.hf_mirror_no_token":    {"The token is sent only to huggingface.co, never to mirrors.", "令牌只会发送给 huggingface.co，不会发给镜像。", "權杖只會傳送給 huggingface.co，不會傳給鏡像。"},
-	"settings.llama_cuda_unverified": {"A download address set here is checked only if a .sha256 file is published beside it; otherwise it runs unverified.", "此处自定义的下载地址只有在旁边发布了 .sha256 文件时才会校验，否则将不经校验直接运行。", "此處自訂的下載位址只有在旁邊發布了 .sha256 檔案時才會驗證，否則將不經驗證直接執行。"},
+	"settings.llama_cuda_unverified": {"Custom downloads require HTTPS and a GitHub digest or .sha256 file. If verification fails, Colaunch tries a source build.", "自定义下载地址需使用 HTTPS，且提供 GitHub 摘要或 .sha256 文件。无法通过校验时会尝试从源码构建。", "自訂下載位址須使用 HTTPS，並提供 GitHub 摘要或 .sha256 檔案。無法通過驗證時會嘗試從原始碼建置。"},
 	"login.paste_invalid":            {"Paste the whole address the browser ended on, including state=… and code=….", "请粘贴浏览器最后停留页面的完整地址（含 state=… 和 code=…）。", "請貼上瀏覽器最後停留頁面的完整網址（含 state=… 和 code=…）。"},
 	"accounts.revoke_failed":         {"Couldn't revoke Colaunch's access. Remove it at myaccount.google.com/permissions.", "未能撤销 Colaunch 的访问权限，请到 myaccount.google.com/permissions 手动移除。", "未能撤銷 Colaunch 的存取權，請到 myaccount.google.com/permissions 手動移除。"},
 

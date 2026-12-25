@@ -95,6 +95,7 @@ class Gateway(socketserver.ThreadingTCPServer):
 class Handler(socketserver.StreamRequestHandler):
     timeout = 15
     sent = False
+    account = None
     last_touch = 0
 
     def activity(self):
@@ -118,14 +119,20 @@ class Handler(socketserver.StreamRequestHandler):
             fields.update(headers)
         self.sent = True
         reason = http.client.responses.get(status, '')
-        self.wfile.write(packet(f'HTTP/1.1 {status} {reason}', fields) + body)
+        self.header_writer.write(packet(f'HTTP/1.1 {status} {reason}', fields))
+        if body:
+            self.wfile.write(body)
 
     def handle(self):
+        self.header_writer = self.wfile
         try:
             self.request_once()
         except Exception:
             if not self.sent:
                 self.reply(502)
+        finally:
+            if self.account is not None:
+                self.server.usage.count(self.account, 'active', -1)
 
     def request_once(self):
         # Parse the raw target before any library can normalize // or obs-fold.
@@ -154,7 +161,8 @@ class Handler(socketserver.StreamRequestHandler):
                 value = headers[name] + ', ' + value
             headers[name] = value
         auth = headers.get('authorization', '').encode('latin1')
-        if not hmac.compare_digest(auth, self.server.auth):
+        account = self.server.usage.authenticate(auth)
+        if account is None:
             return self.reply(401)
         path = target.partition('?')[0]
         if (not path.startswith('/') or path.startswith('//') or '#' in target or '\\' in path
@@ -181,7 +189,9 @@ class Handler(socketserver.StreamRequestHandler):
                 path = api_path(path)
             except ValueError:
                 return self.reply(400)
-        if path.startswith('/__colaunch/') or not allowed(kind, method, path, self.server.base):
+        images = kind == 'comfyui' and (method, path.rstrip('/')) in (
+            ('POST', '/v1/images/generations'), ('GET', '/v1/models'))
+        if path.startswith('/__colaunch/') or not (images or allowed(kind, method, path, self.server.base)):
             return self.reply(403)
         dest = filtered(headers, REQUEST)
         dest.update(Host='127.0.0.1:%d' % self.server.origin[1], Connection='close')
@@ -202,11 +212,21 @@ class Handler(socketserver.StreamRequestHandler):
             dest['Sec-WebSocket-Version'] = '13'
         elif 'upgrade' in headers:
             return self.reply(400)
+        if 'expect' in headers and headers['expect'].lower() != '100-continue':
+            return self.reply(417)
+        denial = self.server.usage.admit(account)
+        if denial:
+            return self.reply(denial)
+        self.account = account
         if 'expect' in headers:
-            if headers['expect'].lower() != '100-continue':
-                return self.reply(417)
             self.wfile.write(b'HTTP/1.1 100 Continue\r\n\r\n')
         self.connection.settimeout(IDLE)
+        self.rfile = UsageStream(self, self.rfile)
+        self.wfile = UsageStream(self, self.wfile)
+        if images:
+            self.activity()
+            headers.pop('authorization', None)
+            return serve_images(self, method, path, headers, int(size))
         with socket.create_connection(self.server.origin, timeout=5) as upstream:
             upstream.settimeout(IDLE)
             upstream.sendall(packet(f'{method} {target} HTTP/1.1', dest))
@@ -294,7 +314,7 @@ class Handler(socketserver.StreamRequestHandler):
         def pump(reader, writer):
             try:
                 while data := reader.read1(BLOCK):
-                    writer.sendall(data)
+                    writer(data)
                     self.activity()
             except OSError:
                 pass
@@ -305,9 +325,9 @@ class Handler(socketserver.StreamRequestHandler):
                     except OSError:
                         pass
 
-        sender = threading.Thread(target=pump, args=(self.rfile, upstream), daemon=True)
+        sender = threading.Thread(target=pump, args=(self.rfile, upstream.sendall), daemon=True)
         sender.start()
-        pump(response.fp, self.connection)
+        pump(response.fp, self.wfile.write)
         sender.join()
 
 
@@ -331,7 +351,8 @@ def main():
         server.origin = ('127.0.0.1', port)
         server.kind = kind
         server.base = api_path(data['basePath'] or '/').removesuffix('/')
-        server.auth = ('Bearer ' + key).encode('ascii')
+        server.usage = GatewayUsage(key, backend)
+        threading.Thread(target=server.usage.control, args=(config.parent.parent, bound), daemon=True).start()
         server.backend = 'Bearer ' + backend if backend else ''
         print('GATEWAY', data['nonce'], bound, flush=True)
         server.serve_forever()

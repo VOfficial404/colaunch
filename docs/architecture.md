@@ -179,6 +179,40 @@ tunnels before releasing the gateway listener. Reattachment checks for stale
 processes and blocks new sharing if cleanup cannot be confirmed. See the
 [API guide](model-api.md#english) for client protocols and limits.
 
+### Images and usage
+
+The ComfyUI gateway also accepts `GET /v1/models` and `POST /v1/images/generations`.
+At startup Go serializes API graphs from the same `comfy.Family.Workflow`
+builders used by Create. The runtime reads the local deployment metadata,
+fills marked graph inputs, submits the prompt and polls that job's history.
+It reads PNG output from the designated SaveImage node over loopback. The
+client receives Base64 in JSON. The user-facing [API guide](model-api.md)
+describes supported fields and limits.
+
+After route and framing checks, the gateway admits an authenticated request
+under one lock. Each credential has a cumulative request count, an active
+count and payload byte counters. Health probes bypass admission. A private
+agent command delivers sealed key operations by atomic rename, authenticates
+against the original gateway credential and returns only numeric snapshots.
+No key management route is exposed over HTTP. Closing the gateway drops all
+counters and credentials.
+
+### Managing models
+
+`Manager.ManageModel` owns one operation per existing session and checks its
+runtime generation. Download-only jobs have independent process IDs and
+completion markers. Switching stages the download before restarting the same
+engine, pins the chosen quantization and attempts one rollback on failure.
+An unconfirmed restart is persisted so the app can withhold stale model
+endpoints after a disconnect. The session's original budget and watchdog
+continue throughout.
+
+`models.py` scans the two managed GGUF locations. Deletion uses an opaque
+snapshot ID, a fresh scan, the shared installer lock and file identity checks.
+`cache.sh` verifies temporary downloads before replacement. See the
+[cache guide](models.md#english) for dependency invalidation and optional Drive
+storage.
+
 ## State
 
 `settings.json` and `state.json` (accounts, and sessions with their

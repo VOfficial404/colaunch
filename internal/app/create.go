@@ -98,7 +98,7 @@ func (cr *createState) init() {
 
 // isComfy reports whether a session serves ComfyUI.
 func isComfy(s *core.Session) bool {
-	if s.Result == nil {
+	if s.ModelPending || s.Models.Action == core.SwitchModel || s.Result == nil {
 		return false
 	}
 	for _, p := range s.Result.Ports {

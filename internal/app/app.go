@@ -39,6 +39,7 @@ const (
 	pageRuntimes = "runtimes"
 	pageChat     = "chat"
 	pageCreate   = "create"
+	pageModels   = "models"
 	pagePorts    = "ports"
 	pageAccounts = "accounts"
 	pagePlugins  = "plugins"
@@ -54,6 +55,7 @@ type App struct {
 
 	deploy   deployState
 	runtimes runtimesState
+	models   modelsState
 	chat     chatState
 	create   createState
 	ports    portsState
@@ -245,6 +247,7 @@ type navItem struct {
 var navItems = []navItem{
 	{pageDeploy, iconRocket, "nav.deploy"},
 	{pageRuntimes, iconServer, "nav.runtimes"},
+	{pageModels, iconFolder, "nav.models"},
 	{pageChat, iconChat, "nav.chat"},
 	{pageCreate, iconSparkles, "nav.create"},
 	{pagePorts, iconCable, "nav.ports"},
@@ -258,7 +261,7 @@ var navItems = []navItem{
 // leave their tab to Create.
 var (
 	mobileNav     = []string{pageDeploy, pageRuntimes, pageChat, pageCreate, pageSettings}
-	settingsLinks = []string{pageAccounts, pagePorts, pagePlugins}
+	settingsLinks = []string{pageAccounts, pageModels, pagePorts, pagePlugins}
 )
 
 func (a *App) wide(c *ui.Context) {
@@ -343,6 +346,8 @@ func (a *App) content(c *ui.Context) {
 		a.deployPage(c)
 	case pageRuntimes:
 		a.runtimesPage(c)
+	case pageModels:
+		a.modelsPage(c)
 	case pageChat:
 		a.chatPage(c)
 	case pageCreate:

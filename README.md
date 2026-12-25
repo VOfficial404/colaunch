@@ -62,7 +62,9 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 Open **API / reverse proxy** under **Runtimes** or **Ports** to copy the actual Base URL and model name. Colaunch picks a free local port if the preferred one is busy.
 
-For access from another device, enable public links under **Settings → Risky features**, then **Enable protected API** on the model port. Confirm a public link or named tunnel separately. The gateway and tunnel run on Colab independently of local forwarding. Each port has its own gateway key. Use OpenAI-compatible clients with llama.cpp or Ollama, native workflows with ComfyUI, or declare an HTTP API path for a custom task. [Reverse proxy setup and client examples](docs/model-api.md#english)
+For access from another device, enable public links under **Settings → Risky features**, then **Enable protected API** on the model port. Confirm a public link or named tunnel separately. The gateway and tunnel run on Colab independently of local forwarding. Each gateway supports multiple keys with separate request and concurrency limits. Use OpenAI-compatible clients with llama.cpp or Ollama, call `POST /v1/images/generations` on a protected image gateway, submit native ComfyUI workflows, or declare an HTTP API path for a custom task. [Gateway setup and client examples](docs/model-api.md#english)
+
+Open **Models** to download, switch and delete GGUF weights on an existing llama.cpp or ComfyUI runtime. Check current GPU memory use against the estimates in the cache list. Compatible software is reused on that runtime. Drive caching is optional and off by default. [Model and cache guide](docs/models.md#english)
 
 For images and videos, select **Images and videos (ComfyUI)** on **Deploy** and enter a diffusion GGUF repository, such as `abenzerps/Qwen-Image-2.1-Turbo-Quantized`. Use **Create** on the running session or **Open** beside its ComfyUI address. Colab may terminate free managed runtimes used primarily through a web UI for content generation, and it prohibits deepfakes on all managed runtimes. [Setup, workflows and GPU guidance](docs/comfyui.md)
 

@@ -97,6 +97,9 @@ func (s *Session) declaredPort(remote int) (plugins.Port, bool) {
 }
 
 func (m *Manager) allowSharing(s *Session) error {
+	if s.ModelPending || s.Models.Action == SwitchModel {
+		return errors.New(i18n.T("models.busy"))
+	}
 	if !m.Settings.Risky.PublicLinks {
 		return ErrPublicLinksOff
 	}

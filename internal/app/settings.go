@@ -179,6 +179,14 @@ func (a *App) settingsPage(c *ui.Context) {
 			})
 		})
 
+		section(c, i18n.T("models.environment"), func() {
+			ui.Text(c, i18n.T("models.environment_help")).FontSize(13).TextColor(t.TextMuted)
+			if switchRow(c, &set.DriveCache, i18n.T("models.drive")) {
+				a.m.SaveSettings()
+			}
+			ui.Text(c, i18n.T("models.drive_help")).FontSize(12).TextColor(t.Warning)
+		})
+
 		section(c, i18n.T("settings.advanced"), func() {
 			if switchRow(c, &set.KeepFailed, i18n.T("settings.keep_failed")) {
 				a.m.SaveSettings()

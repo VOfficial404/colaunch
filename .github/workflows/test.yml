@@ -37,9 +37,8 @@ jobs:
           cache-dependency-path: go.sum
       - name: Check the runtime's scripts
         run: |
-          bash -n internal/plugins/llama.sh
-          bash -n internal/agent/share.sh
-          ${{ matrix.python }} -m py_compile internal/agent/agent.py internal/agent/gateway.py
+          for script in internal/plugins/*.sh internal/agent/*.sh; do bash -n "$script"; done
+          ${{ matrix.python }} -m py_compile internal/agent/*.py
       - name: Vet
         run: go vet ./...
       - name: Build
