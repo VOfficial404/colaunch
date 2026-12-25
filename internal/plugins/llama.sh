@@ -118,13 +118,38 @@ PY
 # manifest covers libraries and newly added files as well as the server.
 install_dir() {
   local key
-  key="$(printf '%s\0' v2 "$ARCH" "$HARDWARE" "$@" | sha256sum | cut -d' ' -f1)" || return 1
+  key="$(printf '%s\0' v2 "$ARCH" "$HARDWARE" "$@" |
+    python3 -I -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')" || return 1
   is_sha256 "$key" && printf '%s/%s-%s' "$ROOT" "$1" "$key"
 }
 
 manifest() {
-  (cd "$1" && [ -z "$(find . ! -type d ! -type f -print -quit)" ] &&
-    find . -type f -print0 | sort -z | xargs -0 -r sha256sum)
+  # One traversal. Refuse unexpected links and devices before probing a cached executable.
+  python3 -I - "$1" <<'PY'
+import hashlib, json, stat, sys
+from pathlib import Path
+
+
+def visit(folder, root):
+    for item in sorted(folder.iterdir()):
+        mode = item.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            visit(item, root)
+        elif stat.S_ISREG(mode):
+            h = hashlib.sha256()
+            with item.open('rb') as src:
+                for chunk in iter(lambda: src.read(4 << 20), b''):
+                    h.update(chunk)
+            print(h.hexdigest(), json.dumps(item.relative_to(root).as_posix()))
+        else:
+            sys.exit(1)
+
+
+root = Path(sys.argv[1])
+if not stat.S_ISDIR(root.lstat().st_mode):
+    sys.exit(1)
+visit(root, root)
+PY
 }
 
 use_server() {
@@ -133,7 +158,7 @@ use_server() {
     [ -s "$dir.sha256" ] && [ ! -L "$dir" ] &&
       manifest "$dir" | cmp -s - "$dir.sha256" || return 1
   fi
-  bin="$(find "$dir" -name llama-server -type f -print -quit)" || return 1
+  bin="$(find "$dir" -name llama-server -type f -print | sed -n '1p')" || return 1
   [ -n "$bin" ] && [ -x "$bin" ] && "$bin" --version >/dev/null 2>&1 || return 1
   if [ "$2" = new ]; then
     manifest "$dir" >"$dir.tmp" && mv -f "$dir.tmp" "$dir.sha256" || return 1

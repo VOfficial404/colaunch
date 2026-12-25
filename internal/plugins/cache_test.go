@@ -36,13 +36,20 @@ func runCache(t *testing.T, dir, script string, success bool) string {
 		}
 		py = "python3"
 	}
+	// Resolve before entering the shell. An unqualified "python3" would
+	// otherwise recursively dispatch to the fixture function of that name.
+	py, err = exec.LookPath(py)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bash, "-s")
+	cmd.WaitDelay = 2 * time.Second // a timed-out child may still hold a copy of stdout
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "NO_PROXY=*", "no_proxy=*", "PY="+filepath.ToSlash(py))
 	cmd.Stdin = strings.NewReader(`
-python3() { "$PY" "$@"; }
+python3() { command "$PY" "$@"; }
 command -v flock >/dev/null || flock() { :; }
 sleep() { if [ "$1" != 120 ]; then command sleep 0.25 >/dev/null 2>&1; fi; }
 export COLAUNCH_HOME=home COLAUNCH_BUSY=busy COLAUNCH_PLUGIN_DIR=plugin
@@ -190,7 +197,7 @@ python3() {
       if [ "$3" = list ]; then echo torch==2.0; return; fi
       echo install >> installs
       touch gguf.py av.py aiohttp.py ;;
-    *) "$PY" "$@" ;;
+    *) command "$PY" "$@" ;;
   esac
 }
 `
@@ -230,7 +237,7 @@ mkdir -p fixture/sub
 printf '#!/bin/bash\n[ "$1" = --version ]\n' >fixture/sub/llama-server
 printf library >fixture/sub/lib.so
 tar czf fixture.tar.gz -C fixture sub
-sum="$(sha256sum fixture.tar.gz | cut -d' ' -f1)"
+sum="$(python3 -I -c 'import hashlib; print(hashlib.sha256(open("fixture.tar.gz", "rb").read()).hexdigest())')"
 cache_file() { echo fetch >> downloads; cp fixture.tar.gz "$4"; }
 prebuilt cpu fixture "$sum"
 first="$SERVER"
