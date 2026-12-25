@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -109,6 +110,7 @@ func TestKernelRelayWireFlow(t *testing.T) {
 	frames := make(chan kernelFrame, kernelWindow)
 	deleted := make(chan struct{}, 1)
 	deleteRelease := make(chan struct{})
+	var handlers sync.WaitGroup
 	var upgrades atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		checkKernelTestRequest(t, req)
@@ -124,6 +126,8 @@ func TestKernelRelayWireFlow(t *testing.T) {
 			}
 			w.WriteHeader(http.StatusNoContent)
 		case req.Method == http.MethodGet && req.URL.Path == kernelTestOwned+"/channels":
+			handlers.Add(1)
+			defer handlers.Done()
 			upgrades.Add(1)
 			serveKernelWire(t, ctx, w, req, func(read func() kernelFrame, send func(kernelFrame)) {
 				first := read()
@@ -161,12 +165,16 @@ func TestKernelRelayWireFlow(t *testing.T) {
 					t.Errorf("expected stream close, got %s", frame.Op)
 				}
 				close(streamClosed)
+				// Force the final comm_close read to lag behind the DELETE request.
+				<-deleteRelease
 			})
 		default:
 			t.Errorf("unexpected control request %s %s", req.Method, req.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
+	// Stop new requests before waiting. Server.Close does not join hijacked handlers.
+	defer handlers.Wait()
 	defer server.Close()
 	defer close(deleteRelease)
 	r, err := OpenKernelRelay(ctx, &Connection{URL: server.URL + "/runtime/", Token: kernelTestToken}, server.Client())
@@ -266,7 +274,10 @@ func TestKernelRelayClosesOnIOPubRateLimit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	release := make(chan struct{})
+	var handlers sync.WaitGroup
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
 		ws, err := websocket.Accept(w, req, nil)
 		if err != nil {
 			t.Error(err)
@@ -279,6 +290,7 @@ func TestKernelRelayClosesOnIOPubRateLimit(t *testing.T) {
 		}
 		<-release
 	}))
+	defer handlers.Wait()
 	defer server.Close()
 	defer close(release)
 	ws, _, err := websocket.Dial(ctx, server.URL, nil)
@@ -384,7 +396,8 @@ func serveKernelWire(t *testing.T, ctx context.Context, w http.ResponseWriter, r
 		send("iopub", "comm_msg", kernelHeader{}, kernelComm{ID: comm.ID, Data: frame})
 	})
 	last := read()
-	if last.Header.Type != "comm_close" || json.Unmarshal(last.Content, &comm) != nil || comm.ID == "" {
+	var closing kernelComm
+	if last.Header.Type != "comm_close" || json.Unmarshal(last.Content, &closing) != nil || closing.ID != comm.ID {
 		t.Error("expected comm_close before deleting the kernel")
 	}
 }

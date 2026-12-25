@@ -324,6 +324,77 @@ func TestGatewayHTTP(t *testing.T) {
 	}
 }
 
+// The client deliberately waits for the first part of the response before
+// sending the rest. This reproduces a full TCP window without relying on a
+// platform-specific buffer size or reducing the large binary round trip.
+func TestGatewayDuplexUpload(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		if err := rc.EnableFullDuplex(); err != nil {
+			t.Error(err)
+			return
+		}
+		var buf [3]byte
+		if _, err := io.ReadFull(r.Body, buf[:]); err != nil || string(buf[:]) != "abc" {
+			t.Error("incomplete first request chunk")
+			return
+		}
+		if r.URL.Path == "/oversize" {
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			if err := rc.Flush(); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		io.WriteString(w, "ack")
+		if err := rc.Flush(); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := io.ReadFull(r.Body, buf[:]); err != nil || string(buf[:]) != "def" {
+			t.Error("incomplete second request chunk")
+			return
+		}
+		io.WriteString(w, "done")
+	}))
+	defer server.Close()
+	base, _, stop := startGateway(t, server, "api", "", "")
+	defer stop()
+	for _, path := range []string{"upload", "oversize"} {
+		t.Run(path, func(t *testing.T) {
+			conn, err := net.DialTimeout("tcp", strings.TrimPrefix(base, "http://"), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			fmt.Fprintf(conn, "POST /%s HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\nContent-Length: 6\r\n\r\nabc", path, gatewayTestKey)
+			res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if path == "oversize" {
+				if res.StatusCode != http.StatusRequestEntityTooLarge {
+					t.Fatalf("early denial: HTTP %d", res.StatusCode)
+				}
+				return
+			}
+			var ack [3]byte
+			if _, err := io.ReadFull(res.Body, ack[:]); err != nil || string(ack[:]) != "ack" {
+				t.Fatalf("no response during upload: %v", err)
+			}
+			if _, err := io.WriteString(conn, "def"); err != nil {
+				t.Fatal(err)
+			}
+			if end, err := io.ReadAll(res.Body); err != nil || string(end) != "done" {
+				t.Fatalf("upload did not complete: %v", err)
+			}
+		})
+	}
+}
+
 func TestGatewayStreaming(t *testing.T) {
 	release := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

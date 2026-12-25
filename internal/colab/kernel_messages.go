@@ -206,6 +206,7 @@ func (r *KernelRelay) writeFrame(frame kernelFrame) error {
 }
 
 func (r *KernelRelay) writeLoop() {
+	defer close(r.writerDone)
 	defer r.Close()
 	tick := time.NewTicker(kernelHeartbeat)
 	defer tick.Stop()

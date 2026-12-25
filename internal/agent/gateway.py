@@ -211,19 +211,50 @@ class Handler(socketserver.StreamRequestHandler):
             upstream.settimeout(IDLE)
             upstream.sendall(packet(f'{method} {target} HTTP/1.1', dest))
             self.activity()
-            left = int(size)
+            # The model server may answer while it is still consuming a large
+            # upload. Drain its response concurrently so neither TCP window
+            # has to hold an entire file. Each accepted connection owns at
+            # most one extra worker (uploads and upgrades are exclusive).
+            sender = None
+            if int(size):
+                sender = threading.Thread(target=self.upload, args=(upstream, int(size)), daemon=True)
+                sender.start()
+            try:
+                with http.client.HTTPResponse(upstream, method=method) as response:
+                    response.begin()
+                    if ws:
+                        return self.websocket(upstream, response, key)
+                    self.download(response)
+            finally:
+                if sender is not None:
+                    # An early final response (e.g. 413) ends the request.
+                    # Unblock both possible waits before closing the readers.
+                    if sender.is_alive():
+                        for sock in (self.connection, upstream):
+                            try:
+                                sock.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+                    sender.join()
+
+    def upload(self, upstream, left):
+        try:
             while left:
                 data = self.rfile.read1(min(BLOCK, left))
                 if not data:
-                    return self.reply(400)
+                    break
                 upstream.sendall(data)
                 left -= len(data)
                 self.activity()
-            with http.client.HTTPResponse(upstream, method=method) as response:
-                response.begin()
-                if ws:
-                    return self.websocket(upstream, response, key)
-                self.download(response)
+        except OSError:
+            pass
+        if left:
+            # Tell the backend about a truncated body. It may still return a
+            # useful status, so the response reader owns the other direction.
+            try:
+                upstream.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
 
     def download(self, response):
         # Never relay redirects, backend diagnostics or authentication challenges.

@@ -61,6 +61,8 @@ type KernelRelay struct {
 	mu      sync.Mutex
 	streams map[string]*kernelStream
 	nextID  uint64
+
+	writerDone chan struct{} // nil if startup failed before the writer started
 }
 
 // OpenKernelRelay permits the built-in ComfyUI (8188) and llama-server (8765)
@@ -124,6 +126,7 @@ func OpenKernelRelayForPorts(ctx context.Context, conn *Connection, client *http
 		r.Close()
 		return nil, err
 	}
+	r.writerDone = make(chan struct{})
 	go r.readLoop()
 	go r.writeLoop()
 	return r, nil
@@ -277,7 +280,17 @@ func (r *KernelRelay) cleanup(client *http.Client, owned *url.URL, header http.H
 	}
 	if r.ws != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-		_ = r.send(ctx, "comm_close", kernelComm{ID: r.commID})
+		// A frame already selected by writeLoop must not follow comm_close.
+		// Share the shutdown deadline so a stalled writer cannot delay DELETE.
+		if r.writerDone != nil {
+			select {
+			case <-r.writerDone:
+			case <-ctx.Done():
+			}
+		}
+		if ctx.Err() == nil {
+			_ = r.send(ctx, "comm_close", kernelComm{ID: r.commID})
+		}
 		cancel()
 		_ = r.ws.CloseNow()
 	}
