@@ -16,6 +16,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      recover_ios:
+        description: Finish an existing draft using a standard Intel macOS runner for iOS only
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -36,7 +41,10 @@ jobs:
         id: tag
         run: |
           tag="v$(jq -r .version mygo.json)"
-          if [ "$GITHUB_EVENT_NAME" = push ]; then
+          if [ "${{ inputs.recover_ios }}" = true ]; then
+            # Recovery must use the original sources, even if main has moved.
+            git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
             if [ "$GITHUB_REF_NAME" != "$tag" ]; then
               echo "::error::$GITHUB_REF_NAME doesn't match the version of mygo.json, $tag"
               exit 1
@@ -46,7 +54,26 @@ jobs:
             git push origin "refs/tags/$tag"
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Check existing draft before iOS recovery
+        if: inputs.recover_ios
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          v="${TAG#v}"
+          draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets)
+          jq -e '.isDraft == true' <<<"$draft" >/dev/null
+          assets=$(jq -r '.assets[] | select(.size > 0 and .state == "uploaded") | .name' <<<"$draft")
+          # Verify the other platforms before skipping their build jobs.
+          for f in colaunch-setup-"$v"-{amd64,arm64}.exe colaunch-"$v"-{amd64,arm64}.dmg \
+              colaunch_"$v"_{amd64,arm64}.deb colaunch-"$v"-1.{x86_64,aarch64}.rpm "colaunch-$v.apk" \
+              colaunch-"$v"-{darwin,linux,windows}-{amd64,arm64}.tar.gz \
+              update-{darwin,linux,windows}-{amd64,arm64}.json SHA256SUMS install.ps1 install.sh; do
+            grep -qxF "$f" <<<"$assets" || { echo "::error::Missing $f in draft"; exit 1; }
+          done
       - name: Create the draft release
+        if: ${{ !inputs.recover_ios }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
@@ -68,6 +95,7 @@ jobs:
 
   desktop:
     needs: draft-release
+    if: ${{ !inputs.recover_ios }}
     name: ${{ matrix.name }}
     defaults:
       run:
@@ -112,6 +140,7 @@ jobs:
 
   android:
     needs: draft-release
+    if: ${{ !inputs.recover_ios }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -177,7 +206,7 @@ jobs:
   # Sideloadly, TrollStore and the like, which sign it again as they install.
   ios:
     needs: draft-release
-    runs-on: macos-latest
+    runs-on: ${{ inputs.recover_ios && 'macos-26-intel' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -255,7 +284,10 @@ jobs:
 
   publish:
     needs: [draft-release, desktop, android, ios]
-    if: ${{ !cancelled() && needs.desktop.result == 'success' && needs.android.result == 'success' && needs.ios.result == 'success' }}
+    if: >-
+      !cancelled() && needs.draft-release.result == 'success' && needs.ios.result == 'success' &&
+      ((needs.desktop.result == 'success' && needs.android.result == 'success') ||
+      (inputs.recover_ios && needs.desktop.result == 'skipped' && needs.android.result == 'skipped'))
     runs-on: ubuntu-latest
     steps:
       - env:
