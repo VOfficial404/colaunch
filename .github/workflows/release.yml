@@ -216,9 +216,22 @@ jobs:
         with:
           ref: refs/tags/${{ needs.draft-release.outputs.tag }}
       - uses: actions/setup-go@v7
+        id: setup
+        timeout-minutes: 6
+        continue-on-error: true
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
+      - name: Resolve the same Go version through the toolchain module
+        if: ${{ !cancelled() && steps.setup.outcome != 'success' }}
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          version="$(awk '$1=="go" {print "go" $2; exit}' go.mod)"
+          [[ "$version" =~ ^go[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          export GOTOOLCHAIN="$version"
+          test "$(go env GOVERSION)" = "$version"
+          echo "GOTOOLCHAIN=$version" >> "$GITHUB_ENV"
       - name: Make a signing identity and a profile for sideloading
         run: |
           set -euo pipefail
@@ -284,7 +297,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.draft-release.outputs.tag }}
-        run: gh release upload "$TAG" build/ios-arm64/*.ipa --clobber --repo "$GITHUB_REPOSITORY"
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          ipa="build/ios-arm64/colaunch-${TAG#v}.ipa"
+          test -s "$ipa"
+          for attempt in 1 2 3 4; do
+            if gh release upload "$TAG" "$ipa" --clobber --repo "$GITHUB_REPOSITORY"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 4 ]; then sleep $((15 * attempt)); fi
+          done
+          exit 1
 
   publish:
     needs: [draft-release, desktop, android, ios]
