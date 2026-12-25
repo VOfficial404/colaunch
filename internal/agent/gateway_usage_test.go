@@ -151,6 +151,26 @@ func TestGatewayUsageGlobalLimit(t *testing.T) {
 	}
 }
 
+// Reading Content-Length bytes can complete before Python returns from
+// sendall and releases the connection slot. Establish that boundary through
+// the private control channel without retrying a billable HTTP request.
+func (g *gatewayRuntime) idleUsage(requests uint64) GatewayUsage {
+	g.t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rows := g.usage(GatewayChange{Op: "list"})
+		if len(rows) != 1 || rows[0].Requests != requests {
+			g.t.Fatalf("unexpected admission count after %d requests: %+v", requests, rows)
+		}
+		if rows[0].Active == 0 {
+			return rows[0]
+		}
+		if time.Now().After(deadline) {
+			g.t.Fatalf("connection slot not released: %+v", rows[0])
+		}
+	}
+}
+
 func TestGatewayUsageImages(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/userdata/colaunch.json" {
@@ -164,11 +184,21 @@ func TestGatewayUsageImages(t *testing.T) {
 	gatewayReject(t, base, "POST /v1/images/generations", "Upgrade: websocket\r\n")
 	gatewayReject(t, base, "POST /v1/images/generations", "Expect: other\r\n")
 	model := gatewayRequest(t, "GET", base+"/v1/models/", gatewayTestKey, nil, 200)
-	body, _ := io.ReadAll(model.Body)
+	body, err := io.ReadAll(model.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row := g.idleUsage(1); row.Down != uint64(len(body)) || row.Up != 0 {
+		t.Fatalf("model list accounting: %+v", row)
+	}
 	bad := gatewayRequest(t, "POST", base+"/v1/images/generations", gatewayTestKey, []byte("{"), 400)
-	msg, _ := io.ReadAll(bad.Body)
+	msg, err := io.ReadAll(bad.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.idleUsage(2) // 429 below must be the quota, not a concurrent request.
 	gatewayRequest(t, "POST", base+"/v1/images/generations", gatewayTestKey, nil, 429)
-	row := g.usage(GatewayChange{Op: "list"})[0]
+	row := g.idleUsage(2)
 	if row.Requests != 2 || row.Active != 0 || row.Up != 1 || row.Down != uint64(len(body)+len(msg)) {
 		t.Fatalf("images accounting: %+v", row)
 	}
