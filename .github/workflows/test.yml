@@ -24,7 +24,8 @@ jobs:
       matrix:
         include:
           - { name: Linux, os: ubuntu-latest, python: python3 }
-          - { name: macOS, os: macos-latest, python: python3 }
+          # Use the standard Intel pool while ARM capacity is constrained.
+          - { name: macOS, os: macos-26-intel, python: python3 }
           - { name: Windows, os: windows-latest, python: python }
     defaults:
       run:

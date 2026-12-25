@@ -17,6 +17,10 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      intel_apple:
+        description: Build both macOS architectures and the iOS app on standard Intel runners
+        type: boolean
+        default: false
       recover_ios:
         description: Finish an existing draft using a standard Intel macOS runner for iOS only
         type: boolean
@@ -100,7 +104,7 @@ jobs:
     defaults:
       run:
         shell: bash
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ inputs.intel_apple && matrix.name == 'macOS' && 'macos-26-intel' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -206,7 +210,7 @@ jobs:
   # Sideloadly, TrollStore and the like, which sign it again as they install.
   ios:
     needs: draft-release
-    runs-on: ${{ inputs.recover_ios && 'macos-26-intel' || 'macos-latest' }}
+    runs-on: ${{ (inputs.recover_ios || inputs.intel_apple) && 'macos-26-intel' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v7
         with:
